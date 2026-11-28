@@ -26,6 +26,13 @@ file_permissions=(
   ["/usr/bin/lumen-graphics"]="0:0:755"
   ["/usr/lib/lumen-update/backend/lumen-update"]="0:0:755"
   ["/usr/lib/lumen-update/session/lumen-updater"]="0:0:755"
+  ["/usr/bin/lumen-snapshots"]="0:0:755"
+  ["/usr/bin/lumen-hibernation"]="0:0:755"
+  ["/usr/bin/lumen-battery"]="0:0:755"
+  ["/usr/bin/lumen-gaming"]="0:0:755"
+  ["/usr/bin/lumen-repo"]="0:0:755"
+  ["/usr/lib/lumen/enable-services"]="0:0:755"
+  ["/usr/lib/systemd/system-sleep/lumen-battery"]="0:0:755"
   ["/etc/sudoers.d"]="0:0:750"
   ["/etc/sudoers.d/90-lumen-live"]="0:0:440"
 )

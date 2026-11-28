@@ -1,0 +1,18 @@
+#!/bin/bash
+# Lumen: start snapshots from the start-up menu (grub-btrfs) with a temporary writable layer over the read-only
+# snapshot: systemd.volatile=overlay. systemd-fstab-generator pulls systemd-volatile-root.service in when that is on
+# the kernel command line; mkinitcpio's systemd hook just doesn't include it. Added by lumen-snapshots setup
+# (/etc/mkinitcpio.conf.d/30-lumen-snapshots.conf). Does nothing on a normal start-up.
+
+build() {
+    add_module overlay
+    add_binary /usr/lib/systemd/systemd-volatile-root
+    add_systemd_unit systemd-volatile-root.service
+}
+
+help() {
+    cat <<HELPEOF
+Lets snapshots started from the boot menu run with a temporary writable layer (systemd.volatile=overlay).
+Needs the systemd hook.
+HELPEOF
+}

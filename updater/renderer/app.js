@@ -88,6 +88,8 @@ function updatePane() {
     return [h('div.upd-hero', big(), h('div', h('h2', 'Couldn’t check for updates'), h('p', S.error)), h('div.spacer'), h('button.btn', { onclick: check }, 'Try Again'))];
   }
   const changes = c.systemChanges;
+  // signed by Lumen's key (lumen-update verify): shown next to the version
+  const signed = c.signature?.status === 'verified' ? ` · signed${c.signature.signer ? ` by ${c.signature.signer.replace(/\s*<.*>$/, '')}` : ''}` : '';
   const out = [];
   if (!changes) {
     out.push(h('div.upd-hero', big(), h('div',
@@ -97,7 +99,7 @@ function updatePane() {
   } else {
     out.push(h('div.upd-hero', big(), h('div',
       h('h2', 'A Lumen update is available'),
-      h('p', `${plural(c.commits.length, 'change')} · ${c.current ? c.current.slice(0, 7) + ' → ' : ''}${c.latest.slice(0, 7)}${c.restart ? ' · needs a restart' : ''}`)),
+      h('p', `${plural(c.commits.length, 'change')} · ${c.current ? c.current.slice(0, 7) + ' → ' : ''}${c.tag || c.latest.slice(0, 7)}${signed}${c.restart ? ' · needs a restart' : ''}`)),
     h('div.spacer'), h('button.btn.primary', { onclick: start }, 'Update Now')));
   }
   if (c.commits.length) {
@@ -122,7 +124,7 @@ function updatePane() {
       h('div.group',
         row('Also update all apps and system packages', toggle(S.opts.upgrade, (v) => { S.opts.upgrade = v; }), 'Arch Linux updates, the kernel and drivers (pacman -Syu). Recommended.'),
         row('Update Flatpak apps', toggle(S.opts.flatpak, (v) => { S.opts.flatpak = v; }))),
-      note('info', 'Your files in your home folder are never changed. System settings you edited yourself are kept, and replaced files are backed up in /var/lib/lumen-update/backups.'));
+      note('info', 'Your files in your home folder are never changed. System settings you edited yourself are kept, and replaced files are backed up in /var/lib/lumen-update/backups. On Btrfs, a snapshot of the whole system is taken first, so you can go back from the start-up menu (Lumen snapshots).'));
   }
   return out;
 }

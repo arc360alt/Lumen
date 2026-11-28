@@ -1,0 +1,11 @@
+[Unit]
+Description=Lumen battery charge limit (lumen-battery, /etc/lumen/battery.conf)
+ConditionPathExists=/etc/lumen/battery.conf
+After=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/lumen-battery apply
+
+[Install]
+WantedBy=multi-user.target

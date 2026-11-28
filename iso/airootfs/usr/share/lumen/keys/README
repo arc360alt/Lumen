@@ -1,0 +1,3 @@
+Public keys that sign Lumen updates (git commits / release tags) and Lumen's packages ([lumen] repository).
+Software Update only trusts the keys installed on the computer itself, never ones from the update it's checking.
+Add or replace a key with tools/signing-key.sh (in the Lumen repository).

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# lumen-repo — Lumen's own package repository for pacman ([lumen]: LiquidDesktop, built from its newest commit and
+# signed), so "pacman -Syu" and Software Update keep LiquidDesktop up to date like every other package.
+#
+#   lumen-repo status
+#   sudo lumen-repo enable | disable
+#   sudo lumen-repo sync        (Software Update runs it) on when it's published, off when it isn't
+#
+# Where it is: PACKAGE_REPO= in /etc/lumen/update.conf (empty = not published yet). Packages and the database must be
+# signed by a key in /usr/share/lumen/keys (SigLevel = Required). It's added to pacman as
+# /etc/pacman.d/lumen.d/lumen.conf, which /etc/pacman.conf includes; with that file missing, pacman works exactly as
+# without it. tools/publish-repo.sh (in the Lumen repository) builds and publishes it.
+set -euo pipefail
+CONF=/etc/pacman.d/lumen.d/lumen.conf
+UPDATE_CONF=/etc/lumen/update.conf
+KEYS=/usr/share/lumen/keys
+die() { echo "lumen-repo: $*" >&2; exit 1; }
+url() { { sed -n 's/^PACKAGE_REPO=//p' "$UPDATE_CONF" 2>/dev/null || true; } | tail -1 | tr -d '"' | sed 's|/*$||'; }
+keys() { ls "$KEYS"/*.asc 2>/dev/null || true; }
+current() { { sed -n 's/^Server = //p' "$CONF" 2>/dev/null || true; } | head -1; }
+
+enable() {   # <quiet: 1 = a missing repository isn't an error>
+  local u k fpr; u="$(url)"
+  [ -n "$u" ] || { (($1)) && return 0; die "no package repository is set (PACKAGE_REPO= in $UPDATE_CONF)."; }
+  [ -n "$(keys)" ] || { (($1)) && return 0; die "no signing key in $KEYS, so its packages couldn't be checked."; }
+  if ! curl -fsSL --max-time 30 -o /dev/null "$u/lumen.db"; then
+    (($1)) && { echo "Lumen's package repository ($u) can't be reached right now; trying again next time."; return 0; }
+    die "can't reach $u/lumen.db."
+  fi
+  for k in $(keys); do
+    pacman-key --add "$k" >/dev/null 2>&1 || die "couldn't add $k to pacman's keyring (sudo pacman-key --init first?)."
+    for fpr in $(gpg --batch --with-colons --show-keys "$k" 2>/dev/null | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }'); do
+      pacman-key --lsign-key "$fpr" >/dev/null 2>&1 || die "couldn't trust key $fpr."
+    done
+  done
+  mkdir -p "$(dirname "$CONF")"
+  cat >"$CONF" <<EOF
+# Written by lumen-repo: Lumen's own packages (LiquidDesktop…), signed by Lumen's key. Off: sudo lumen-repo disable
+[lumen]
+SigLevel = Required DatabaseRequired
+Server = $u
+EOF
+  echo "Lumen's package repository is on ($u)."
+}
+
+CMD="${1:-status}"
+[ "$CMD" = status ] || [ "$CMD" = -h ] || [ "$CMD" = --help ] || [ "$(id -u)" = 0 ] || die "this needs root: sudo lumen-repo $CMD"
+case "$CMD" in
+status)
+  if [ -f "$CONF" ]; then echo "On: $(current)"; else echo "Off$([ -n "$(url)" ] && echo " (published at $(url); turn it on: sudo lumen-repo enable)" || echo ' (not published yet)')."; fi
+  ;;
+enable) enable 0 ;;
+disable) rm -f "$CONF"; echo "Lumen's package repository is off." ;;
+sync)
+  if [ -z "$(url)" ]; then [ -f "$CONF" ] && { rm -f "$CONF"; echo "Lumen's package repository is off (no longer published)."; }; exit 0; fi
+  # nothing to do, unless the address changed or a new key came with an update
+  [ -f "$CONF" ] && [ "$(current)" = "$(url)" ] && [ -z "$(find "$KEYS" -name '*.asc' -newer "$CONF" 2>/dev/null)" ] && exit 0
+  enable 1
+  ;;
+-h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+*) die "unknown command $CMD (see --help)" ;;
+esac

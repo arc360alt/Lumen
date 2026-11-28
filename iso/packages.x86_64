@@ -208,3 +208,23 @@ git
 gparted
 zram-generator
 os-prober
+gnupg
+# snapshots on Btrfs (lumen-snapshots): one before and after every package change and Lumen update, listed in the
+# start-up menu
+snapper
+snap-pac
+grub-btrfs
+inotify-tools
+# background services (/usr/lib/lumen/enable-services): power modes, printing and network printers, SSD TRIM,
+# package cache cleanup, mirror list refresh, battery details
+power-profiles-daemon
+cups
+avahi
+nss-mdns
+pacman-contrib
+reflector
+upower
+# laptops: Intel thermal control, rotation and light sensors (2-in-1s), Thunderbolt docks
+thermald
+iio-sensor-proxy
+bolt

@@ -9,11 +9,16 @@
 # Settings (JSON):
 #   locale, timezone, keyboard{layout,variant}, hostname,
 #   user{fullName,username,password,autologin,avatar(data:image/png;base64,…)}, root ("same" | "locked"),
-#   storage{mode: "erase" | "manual", filesystem: ext4|btrfs|xfs, swap: zram|none,
+#   storage{mode: "erase" | "manual", filesystem: ext4|btrfs|xfs, swap: zram|none, hibernate: bool (swap file, lumen-hibernation),
 #           erase:  disk, encrypt, passphrase
 #           manual: root, efi, formatEfi, home, formatHome},
 #   drivers{nvidia: bool (NVIDIA's driver instead of nouveau), hybrid: bool (NVIDIA + another GPU), prime: bool (nvidia-prime),
-#           laptop: bool}
+#           laptop: bool},
+#   gaming: bool (Steam, GameMode, MangoHud, 32-bit drivers: lumen-gaming; needs the internet)
+#
+# Btrfs installs get snapshots (lumen-snapshots: snapper, snap-pac, grub-btrfs). With Btrfs, UEFI and no
+# encryption, the EFI partition is mounted at /efi, so the kernel lives in /boot on Btrfs and every snapshot has
+# the kernel that goes with it.
 #
 # Output for the UI: ordinary log lines, plus  @@PROGRESS <pct> <text>,  @@STEP <id>,  @@ERROR <text>,  @@DONE
 set -Eeuo pipefail
@@ -79,6 +84,8 @@ ROOTMODE="$(cfg .root)";               ROOTMODE="${ROOTMODE:-locked}"
 MODE="$(cfg .storage.mode)"
 FS="$(cfg .storage.filesystem)";       FS="${FS:-ext4}"
 SWAP="$(cfg .storage.swap)";           SWAP="${SWAP:-zram}"
+HIBERNATE="$(cfg .storage.hibernate)"
+GAMING="$(cfg .gaming)"
 DISK="$(cfg .storage.disk)"
 ENCRYPT="$(cfg .storage.encrypt)"
 PASSPHRASE="$(cfg .storage.passphrase)"
@@ -153,6 +160,8 @@ if [ "$MODE" = erase ]; then
 size=1GiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI system partition\"
 type=$ROOT_GUID, name=\"Lumen\""
     EFI_DEV="$(partdev "$DISK" 1)"; ROOT_DEV="$(partdev "$DISK" 2)"; ESP_MNT=/boot; FORMAT_ESP=1
+    # Btrfs: the kernel stays in /boot on Btrfs (in every snapshot); GRUB can't read an encrypted one, though
+    [ "$FS" = btrfs ] && [ "$ENCRYPT" != true ] && ESP_MNT=/efi
   elif [ "$ENCRYPT" = true ]; then
     # BIOS + encryption: GRUB reads the kernel from a small unencrypted /boot
     LAYOUT="label: gpt
@@ -203,16 +212,21 @@ fi
 progress 10 "Mounting…"
 run mkdir -p "$T"
 if [ "$FS" = btrfs ]; then
-  # the usual Arch layout: subvolumes for the system, homes, logs and the package cache (snapshot-friendly)
+  # the usual Arch layout: subvolumes for the system, homes, logs, the package cache, snapshots (lumen-snapshots)
+  # and the hibernation swap file (lumen-hibernation); only @ is ever snapshotted or rolled back
+  SUBVOLS=(@ @home @log @pkg @snapshots)
+  [ "$HIBERNATE" = true ] && SUBVOLS+=(@swap)
   run mount "$FS_DEV" "$T"
-  for sv in @ @home @log @pkg; do run btrfs subvolume create "$T/$sv"; done
+  for sv in "${SUBVOLS[@]}"; do run btrfs subvolume create "$T/$sv"; done
   run umount "$T"
   BOPT=noatime,compress=zstd:1
   run mount -o "subvol=@,$BOPT" "$FS_DEV" "$T"
-  run mkdir -p "$T/home" "$T/var/log" "$T/var/cache/pacman/pkg"
+  run mkdir -p "$T/home" "$T/var/log" "$T/var/cache/pacman/pkg" "$T/.snapshots"
   [ -z "$HOME_PART" ] && run mount -o "subvol=@home,$BOPT" "$FS_DEV" "$T/home"
   run mount -o "subvol=@log,$BOPT" "$FS_DEV" "$T/var/log"
   run mount -o "subvol=@pkg,$BOPT" "$FS_DEV" "$T/var/cache/pacman/pkg"
+  run mount -o "subvol=@snapshots,$BOPT" "$FS_DEV" "$T/.snapshots"
+  if [ "$HIBERNATE" = true ]; then run mkdir -p "$T/swap"; run mount -o "subvol=@swap,noatime" "$FS_DEV" "$T/swap"; fi
 else
   run mount "$FS_DEV" "$T"
 fi
@@ -392,6 +406,8 @@ progress 83 "Turning on system services…"
 inchroot "systemctl disable sshd.service iwd.service systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service >/dev/null 2>&1 || true
 systemctl enable greetd.service NetworkManager.service bluetooth.service systemd-timesyncd.service systemd-resolved.service >/dev/null
 systemctl set-default graphical.target >/dev/null"
+# power modes, printing, network printers, SSD TRIM, cache cleanup, mirrors, systemd-oomd, laptop extras
+inchroot "/usr/lib/lumen/enable-services"
 if [ "$SWAP" = zram ]; then
   printf '# Written by the Lumen installer: compressed swap in memory\n[zram0]\nzram-size = min(ram / 2, 8192)\ncompression-algorithm = zstd\n' | put /etc/systemd/zram-generator.conf
 else
@@ -459,6 +475,13 @@ fi
 # software only while no real GPU driver drives the screen, so installing NVIDIA's driver later just works.
 [ "$SOFTWARE_GL" = true ] && log "Graphics: nouveau drives the screen, so Lumen will draw in software until NVIDIA's driver is installed (see: lumen-graphics)."
 
+# ------------------------------------------------------------------ gaming (needs the internet)
+if [ "$GAMING" = true ]; then
+  progress 87 "Setting up for gaming (downloading Steam and the newest updates)…"
+  inchroot "lumen-gaming enable --user $USERNAME" \
+    || log "Couldn't set up gaming (no internet?). After starting Lumen: sudo lumen-gaming enable"
+fi
+
 # ------------------------------------------------------------------ 4. start-up
 step boot
 progress 87 "Building the start-up image…"
@@ -470,6 +493,9 @@ put /etc/mkinitcpio.conf.d/10-lumen.conf <<EOF
 # Written by the Lumen installer: the Lumen boot screen$( [ "$ENCRYPT" = true ] && echo ", and unlocking the encrypted disk" )
 HOOKS=(base systemd plymouth autodetect microcode modconf kms keyboard sd-vconsole block$CRYPT_HOOK filesystems fsck)
 EOF
+# Btrfs: snapshots (snapper + snap-pac + grub-btrfs, and the initramfs hook for starting them; written before
+# mkinitcpio and grub-mkconfig below, which pick them up)
+[ "$FS" = btrfs ] && inchroot "lumen-snapshots setup --no-rebuild"
 if [ "$ENCRYPT" = true ]; then
   LUKS_UUID="$( ((DRY)) && echo 0000-dry-run || blkid -s UUID -o value "$ROOT_DEV")"
   CMDLINE_EXTRA="rd.luks.name=$LUKS_UUID=cryptroot root=/dev/mapper/cryptroot"
@@ -481,6 +507,11 @@ inchroot "sed -i -e 's/^#\?GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR=\"Lumen\"/' \
   -e 's/^#\?GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT=\"loglevel=3 quiet splash\"/' \
   -e 's|^#\?GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"$CMDLINE_EXTRA\"|' /etc/default/grub
 $( [ "$MODE" = manual ] && echo "sed -i 's/^#\?GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' /etc/default/grub; grep -q '^GRUB_DISABLE_OS_PROBER' /etc/default/grub || echo GRUB_DISABLE_OS_PROBER=false >> /etc/default/grub" )"
+# hibernation: a swap file as big as the memory, and resume= / resume_offset= on the kernel command line
+if [ "$HIBERNATE" = true ]; then
+  progress 94 "Making room for hibernation…"
+  inchroot "lumen-hibernation enable --no-bootloader" || log "Couldn't set up hibernation. Later: sudo lumen-hibernation enable"
+fi
 if ((UEFI)); then
   inchroot "grub-install --target=x86_64-efi --efi-directory=$ESP_MNT --bootloader-id=Lumen --recheck"
   # a copy at the fallback path too, for firmware that forgets boot entries (not on a shared ESP)
@@ -500,6 +531,8 @@ if ((UEFI)); then
 else
   inchroot "grub-install --target=i386-pc --recheck $BOOT_DISK"
 fi
+# the first snapshot: Lumen exactly as installed (before grub-mkconfig, so the start-up menu lists it)
+[ "$FS" = btrfs ] && inchroot "snapper --no-dbus -c root create --cleanup-algorithm number --userdata important=yes -d 'Lumen installed'"
 inchroot "grub-mkconfig -o /boot/grub/grub.cfg"
 
 progress 98 "Finishing up…"

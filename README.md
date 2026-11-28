@@ -42,6 +42,23 @@ Other options: `--bios` (legacy BIOS), `--reset` (blank virtual disk), `--iso FI
 - **LiquidDesktop's login screen.** greetd runs `liquid-desktop-greeter` inside cage. This is the same setup that LiquidDesktop's *Settings › Lock Screen › Login Screen* writes (`main/sddm.js`, `useWebGreeter`).
 - **Flatpak with Flathub** as a system-wide remote (`/etc/flatpak/remotes.d/flathub.flatpakrepo`), which LiquidDesktop's App Store uses directly.
 - Fonts (Noto, emoji, CJK), GParted and zram swap.
+- **Snapshots on Btrfs** (`lumen-snapshots`): snapper takes one before and after every package change (snap-pac) and
+  Software Update takes one before every Lumen update. They're listed in the start-up menu under **Lumen snapshots**
+  (grub-btrfs) and start with a temporary writable layer (`systemd.volatile=overlay`, added to the start-up image by
+  the [lumen-snapshots hook](iso/airootfs/etc/initcpio/install/lumen-snapshots)), so you can look around safely, then keep one:
+  `sudo lumen-snapshots rollback <number>` (the system you had is kept until `sudo lumen-snapshots cleanup`).
+  `/home`, `/var/log`, the package cache and `/swap` are separate subvolumes and are never rolled back.
+- **Hibernation** (`lumen-hibernation enable|disable|status`): a swap file the size of the memory (`/swap/swapfile` in
+  its own `@swap` subvolume, or `/swapfile`), used after zram, with `resume=` / `resume_offset=` on the kernel command
+  line. On laptops, closing the lid on battery sleeps and hibernates after 2 hours (suspend-then-hibernate).
+- **Background services** ([/usr/lib/lumen/enable-services](iso/airootfs/usr/lib/lumen/enable-services)):
+  power-profiles-daemon, printing (CUPS) and network printers (Avahi + nss-mdns), weekly SSD TRIM, `paccache`,
+  `reflector`, and **systemd-oomd**, which stops a runaway app before the computer freezes.
+- **Laptops:** a battery charge limit (`sudo lumen-battery limit 80`; exact thresholds, or Lenovo's fixed ~80%
+  Long Life / conservation mode), thermald on Intel, iio-sensor-proxy (rotation, light sensor) and bolt (Thunderbolt).
+- **Gaming** (`sudo lumen-gaming enable`, or a switch in the installer): Steam, GameMode, MangoHud, Gamescope and the
+  32-bit graphics drivers from `[multilib]`, which is on in `/etc/pacman.conf`. With NVIDIA's driver also a 12 GB
+  shader cache.
 
 ### The live system
 
@@ -93,9 +110,16 @@ LUMEN_FAKE_GPUS=laptop npm start     # Intel + RTX 4070 laptop   (or: desktop, o
 
 In the **Storage** step you can:
 
-- **Erase a disk.** GPT, a 1 GiB EFI partition on UEFI, and ext4 / Btrfs (with `@ @home @log @pkg` subvolumes) / XFS. LUKS2 encryption is optional.
+- **Erase a disk.** GPT, a 1 GiB EFI partition on UEFI, and ext4 / Btrfs (with `@ @home @log @pkg @snapshots`, and `@swap`
+  for hibernation) / XFS. LUKS2 encryption is optional. With Btrfs on UEFI and no encryption, the EFI partition is
+  mounted at `/efi`, so the kernel stays in `/boot` on Btrfs and every snapshot has its own kernel. (With encryption
+  `/boot` is the EFI partition, because GRUB can't read LUKS2; `lumen-snapshots rollback` then puts the snapshot's
+  kernel back there.)
 - **Use existing partitions.** You choose the partitions for `/`, EFI and an optional `/home` (you can keep its files). os-prober finds other systems for the boot menu. There's also a button that opens GParted.
-- Turn zram swap on or off.
+- Turn zram swap on or off, and **allow hibernation** (a swap file the size of the memory).
+
+In the **Drivers** step there's also **Set up for gaming** (`lumen-gaming`), which needs the internet and installs the
+newest updates along with it.
 
 **How it installs.** `backend/lumen-install` is a bash script that runs as root. It gets the settings as JSON on stdin, so
 passwords never appear on a command line or in a file. It copies the live system's read-only squashfs to the disk (an offline install like Calamares' unpackfs; no internet needed), then:
@@ -104,9 +128,12 @@ passwords never appear on a command line or in a file. It copies the live system
 2. Sets locale, time zone, keyboard (console and X11) and hostname.
 3. Creates the user (in `wheel`, sudo with a password) and a picture for the login screen.
 4. Writes greetd's config for LiquidDesktop's login screen, plus an auto-login entry if you chose one.
-5. Enables NetworkManager, Bluetooth and greetd. On the first boot with internet, `lumen-package-lists.service` runs `pacman -Sy` once, so installing software works straight away. Until there's internet, it retries every minute.
+5. Enables NetworkManager, Bluetooth, greetd and the [background services](iso/airootfs/usr/lib/lumen/enable-services). On the first boot with internet, `lumen-package-lists.service` runs `pacman -Sy` once, so installing software works straight away. Until there's internet, it retries every minute.
 6. Initializes the pacman keyring and installs the graphics driver that was chosen.
-7. Builds the initramfs (systemd-based, with the Plymouth boot screen) and installs GRUB (UEFI or BIOS) with `quiet splash`.
+7. Gaming, if chosen (`lumen-gaming enable`).
+8. Btrfs: sets up snapshots (`lumen-snapshots setup`); hibernation, if chosen (`lumen-hibernation enable`).
+9. Builds the initramfs (systemd-based, with the Plymouth boot screen), installs GRUB (UEFI or BIOS) with `quiet splash`,
+   and on Btrfs takes the first snapshot, "Lumen installed".
 
 ### Trying the installer safely
 
@@ -147,7 +174,36 @@ and window. The engine is `lumen-update` ([updater/backend/lumen-update](updater
 5. **One-time steps:** scripts in [update/migrations/](update/migrations/) run once per computer, for anything that
    isn't "a file changed". See the README there.
 6. **Afterwards:** `systemctl daemon-reload`, `mkinitcpio -P` and `grub-mkconfig` run when files that need them
-   changed.
+   changed, and `lumen-repo sync` turns Lumen's package repository on once it's published (below).
+
+Before step 2, on Btrfs, it takes a **snapshot** of the whole system; the log says how to go back to it.
+
+**Signed updates.** [/etc/lumen/update.conf](iso/airootfs/etc/lumen/update.conf) sets:
+
+- `CHANNEL=branch` (the default): the newest commit on `BRANCH`. `CHANNEL=release`: the newest `v*` tag instead
+  ([tools/release.sh](tools/release.sh) makes signed ones).
+- `VERIFY=auto` (the default): once a computer has a public key in `/usr/share/lumen/keys`, it only installs a commit
+  (or tag) signed by that key, and refuses everything else. Only keys that are already on the computer count, never
+  the ones in the update being checked. Until a key ships, unsigned updates are still allowed. `VERIFY=required`
+  refuses updates when there's no key; `VERIFY=off` doesn't check.
+
+To turn it on: `tools/signing-key.sh <your key>` (or `--new "Name <e-mail>"`). It exports the public key to
+`iso/airootfs/usr/share/lumen/keys/` and sets git to sign every commit and tag in this repository. Commit and push
+the key. From then on, **every commit you push must be signed by that key**; commits made on github.com (web edits,
+merge buttons) are signed by GitHub's key and computers refuse them until one of yours is on top.
+
+**Lumen's package repository** (`[lumen]`): `liquid-desktop-git` built from LiquidDesktop's newest commit, every package
+and the database signed with the same key, published as the GitHub release `packages`. Once it's on, LiquidDesktop updates
+with `pacman -Syu` and Software Update like everything else.
+
+- Publish by hand: `LUMEN_SIGN_KEY=<fingerprint> tools/publish-repo.sh` (needs `github-cli`, logged in).
+- Or every night with [.github/workflows/packages.yml](.github/workflows/packages.yml): add the private key as the
+  repository secret `LUMEN_SIGNING_KEY` (no passphrase; a separate signing subkey is a good idea). It skips nights when
+  LiquidDesktop didn't change.
+- Then set `PACKAGE_REPO=https://github.com/arc360alt/Lumen/releases/download/packages` in
+  `iso/airootfs/etc/lumen/update.conf` and push. Computers turn it on with their next update (`lumen-repo sync`,
+  which writes `/etc/pacman.d/lumen.d/lumen.conf`; `/etc/pacman.conf` includes that folder). `lumen-repo status`
+  shows where it stands.
 
 **Starting point:** each ISO records its starting point in `/usr/share/lumen`:
 - the commit (`build-info`)
@@ -174,6 +230,9 @@ sudo lumen-update apply --upgrade  # update from a terminal
 build.sh                      builds everything
 run-vm.sh                     runs the newest ISO in QEMU
 tools/make-branding.sh        regenerates the boot screen images and the fastfetch logo from the Lumen logo
+tools/signing-key.sh          sets up the key that signs updates and packages
+tools/release.sh              makes a signed release tag (CHANNEL=release)
+tools/publish-repo.sh         builds, signs and publishes the [lumen] package repository
 iso/                          archiso profile (releng + Lumen): packages.x86_64, pacman.conf, airootfs/
 installer/                    Install Lumen (main/ renderer/ backend/ session/ packaging/ tools/)
 updater/                      Software Update (the app, and the lumen-update engine in backend/)

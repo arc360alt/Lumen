@@ -15,13 +15,18 @@
 #   base == new    → kept (you changed it, the update didn't)
 #   otherwise      → yours is kept; the new version is saved next to it as <file>.lumennew
 # Files in update/exclude.list and everything in /home are never touched. Replaced files are backed up first
-# (/var/lib/lumen-update/backups). Output for the app: log lines plus @@PROGRESS <pct> <text>, @@ERROR, @@DONE.
+# (/var/lib/lumen-update/backups), and on Btrfs a snapshot of the whole system is taken (lumen-snapshots).
+# Output for the app: log lines plus @@PROGRESS <pct> <text>, @@ERROR, @@DONE.
+#
+# Trust: /etc/lumen/update.conf sets CHANNEL (branch: BRANCH's newest commit, release: the newest v* tag) and
+# VERIFY. Once this computer has a key in /usr/share/lumen/keys, the commit (or tag) must be signed by it, or
+# nothing is installed. Only the keys already on the computer count, never ones in the update itself.
 #
 # Testing: --dry-run (print, change nothing; no root), --root <dir> (a system in a folder), --repo <url or path>.
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8
 
-CMD="" ROOT=/ DRY=0 REPO="" BRANCH="" COMMIT="" UPGRADE=0 FLATPAK=0 ARG=""
+CMD="" ROOT=/ DRY=0 REPO="" BRANCH="" CHANNEL="" COMMIT="" UPGRADE=0 FLATPAK=0 ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     check|apply|status|history) CMD=$1 ;;
@@ -29,6 +34,7 @@ while [ $# -gt 0 ]; do
     --root) ROOT="${2:?}"; shift ;;
     --repo) REPO="${2:?}"; shift ;;
     --branch) BRANCH="${2:?}"; shift ;;
+    --channel) CHANNEL="${2:?}"; shift ;;
     --commit) COMMIT="${2:?}"; shift ;;
     --repo-dir) REPO_DIR_ARG="${2:?}"; shift ;;
     --upgrade) UPGRADE=1 ;;
@@ -49,13 +55,15 @@ die() { echo "@@ERROR $*"; exit 1; }
 trap 'echo "@@ERROR “$BASH_COMMAND” failed (line $LINENO)."' ERR
 run() { echo "+ $*"; ((DRY)) || "$@"; }
 
-# where updates come from: /etc/lumen/update.conf (REPO=, BRANCH=), unless given
-if [ -f "$R/etc/lumen/update.conf" ]; then
-  CONF_REPO="$(sed -n 's/^REPO=//p' "$R/etc/lumen/update.conf" | tail -1)"
-  CONF_BRANCH="$(sed -n 's/^BRANCH=//p' "$R/etc/lumen/update.conf" | tail -1)"
-fi
-REPO="${REPO:-${CONF_REPO:-https://github.com/arc360alt/Lumen}}"
-BRANCH="${BRANCH:-${CONF_BRANCH:-main}}"
+# where updates come from: /etc/lumen/update.conf (REPO=, BRANCH=, CHANNEL=, VERIFY=), unless given
+conf() { [ -f "$R/etc/lumen/update.conf" ] && sed -n "s/^$1=//p" "$R/etc/lumen/update.conf" | tail -1 | tr -d '"' || true; }
+REPO="${REPO:-$(conf REPO)}";          REPO="${REPO:-https://github.com/arc360alt/Lumen}"
+BRANCH="${BRANCH:-$(conf BRANCH)}";    BRANCH="${BRANCH:-main}"
+CHANNEL="${CHANNEL:-$(conf CHANNEL)}"; CHANNEL="${CHANNEL:-branch}"
+VERIFY="$(conf VERIFY)";               VERIFY="${VERIFY:-auto}"
+case "$CHANNEL" in branch|release) ;; *) die "Unknown CHANNEL=$CHANNEL in /etc/lumen/update.conf (branch or release)." ;; esac
+case "$VERIFY" in auto|required|off) ;; *) die "Unknown VERIFY=$VERIFY in /etc/lumen/update.conf (auto, required or off)." ;; esac
+KEYS_DIR="$R/usr/share/lumen/keys"
 if [ "$(id -u)" = 0 ] && ! ((DRY)); then CACHE=/var/cache/lumen-update; else CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/lumen-update"; fi
 
 # ------------------------------------------------------------------ hashes
@@ -119,13 +127,52 @@ fetch() {
     rm -rf "$G"
     git clone -q --no-checkout --branch "$BRANCH" "$REPO" "$G" || die "Couldn't download $REPO. Check the internet connection."
   fi
-  LATEST="$(git -C "$G" rev-parse "refs/remotes/origin/$BRANCH")"
+  TAG=""
+  if [ "$CHANNEL" = release ]; then
+    # releases: the newest v* tag (tools/release.sh makes them)
+    git -C "$G" fetch -q --force --tags origin || die "Couldn't reach $REPO. Check the internet connection."
+    TAG="$(git -C "$G" tag -l 'v*' --sort=-v:refname | head -1)"
+    [ -n "$TAG" ] || die "There's no Lumen release yet (no v* tags in $REPO). Set CHANNEL=branch in /etc/lumen/update.conf to follow $BRANCH."
+    LATEST="$(git -C "$G" rev-parse "refs/tags/$TAG^{commit}")"
+  else
+    LATEST="$(git -C "$G" rev-parse "refs/remotes/origin/$BRANCH")"
+  fi
   TARGET="${COMMIT:-$LATEST}"
   git -C "$G" cat-file -e "$TARGET^{commit}" 2>/dev/null || die "The update ($TARGET) isn't in the repository any more. Check again."
+  # a tag only vouches for its own commit
+  [ -n "$TAG" ] && [ "$TARGET" != "$LATEST" ] && TAG="$(git -C "$G" tag -l 'v*' --points-at "$TARGET" --sort=-v:refname | head -1)"
+  verify "$G"
   git -C "$G" -c advice.detachedHead=false checkout -q --force "$TARGET"
   git -C "$G" clean -q -ffdx
   REPO_DIR="$G"
   [ -f "$G/update/stage-root.sh" ] || die "The Lumen repository ($REPO, ${TARGET:0:7}) doesn't have Software Update's files yet (update/stage-root.sh). Push the commit that adds them."
+}
+
+# is the update signed by Lumen's key? → SIGNATURE (verified | no-key | off), SIGNER. Refuses (die) otherwise.
+verify() {   # <repo dir>
+  SIGNATURE=off SIGNER=""
+  local keys=() k
+  for k in "$KEYS_DIR"/*.asc; do [ -f "$k" ] && keys+=("$k"); done
+  [ "$VERIFY" = off ] && { log "Not checking signatures (VERIFY=off)."; return 0; }
+  if [ ${#keys[@]} = 0 ]; then
+    [ "$VERIFY" = required ] && die "Updates must be signed (VERIFY=required), but this computer has no Lumen key in /usr/share/lumen/keys."
+    SIGNATURE=no-key; return 0
+  fi
+  command -v gpg >/dev/null || die "gpg isn't installed, so the update's signature can't be checked (sudo pacman -S gnupg)."
+  local gh out rc=0 fpr
+  gh="$(mktemp -d "${TMPDIR:-/tmp}/lumen-gpg.XXXXXX")"
+  gpg --homedir "$gh" --batch --quiet --import "${keys[@]}" 2>/dev/null || { rm -rf "$gh"; die "Couldn't read the Lumen keys in /usr/share/lumen/keys."; }
+  for fpr in $(gpg --homedir "$gh" --batch --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }'); do
+    echo "$fpr:6:"
+  done | gpg --homedir "$gh" --batch --quiet --import-ownertrust 2>/dev/null || true
+  if [ -n "$TAG" ]; then out="$(GNUPGHOME="$gh" git -C "$1" -c gpg.format=openpgp -c gpg.program=gpg verify-tag --raw "$TAG" 2>&1)" || rc=$?
+  else out="$(GNUPGHOME="$gh" git -C "$1" -c gpg.format=openpgp -c gpg.program=gpg verify-commit --raw "$TARGET" 2>&1)" || rc=$?; fi
+  rm -rf "$gh"
+  if [ "$rc" != 0 ] || ! grep -q 'VALIDSIG' <<<"$out"; then
+    die "The update ${TAG:-${TARGET:0:7}} isn't signed with Lumen's key, so it wasn't installed. If you publish Lumen, sign it (git commit -S, or tools/release.sh)."
+  fi
+  SIGNATURE=verified
+  SIGNER="$(sed -n 's/.*GOODSIG [0-9A-F]* //p' <<<"$out" | head -1)"
 }
 
 # everything an update would do → $PLAN/{added,updated,conflicts,removed,kept,packages,migrations,commits,manifest}
@@ -171,7 +218,7 @@ plan() {
   # packages added to the ISO's list since this computer was installed / last updated (the ones not installed yet)
   local local_pkgs="liquid-desktop-git lumen-installer"
   grep -Ev '^[[:space:]]*(#|$)' "$REPO_DIR/iso/packages.x86_64" | awk '{print $1}' | sort -u >"$PLAN/pk.new"
-  grep -Ev '^[[:space:]]*(#|$)' "$(base_file packages packages.base)" | awk '{print $1}' | sort -u >"$PLAN/pk.base"
+  { grep -Ev '^[[:space:]]*(#|$)' "$(base_file packages packages.base)" || true; } | awk '{print $1}' | sort -u >"$PLAN/pk.base"   # (none yet: a system in a folder)
   : >"$PLAN/packages"
   while read -r p; do
     [[ " $local_pkgs " == *" $p "* ]] && continue
@@ -213,11 +260,13 @@ if [ "$CMD" = check ]; then
   needs '^(etc/mkinitcpio|etc/plymouth/|usr/share/plymouth/|etc/modprobe\.d/|usr/lib/modprobe\.d/|etc/default/grub)' && REBOOT=true
   jq -n \
     --arg repo "$REPO" --arg branch "$BRANCH" --arg current "$BASE_COMMIT" --arg latest "$TARGET" --argjson baseKnown "$BASE_KNOWN" \
+    --arg channel "$CHANNEL" --arg tag "$TAG" --arg signature "$SIGNATURE" --arg signer "$SIGNER" \
     --argjson commits "$(jq -R 'split("\u001f") | {hash: .[0], short: .[1], author: .[2], time: (.[3] | tonumber), subject: .[4]}' "$PLAN/commits" | jq -s .)" \
     --argjson added "$(arr "$PLAN/added")" --argjson updated "$(arr "$PLAN/updated")" --argjson conflicts "$(arr "$PLAN/conflicts")" \
     --argjson removed "$(arr "$PLAN/removed")" --argjson packages "$(arr "$PLAN/packages")" --argjson dropped "$(arr "$PLAN/packages-dropped")" \
     --argjson migrations "$(arr "$PLAN/migrations")" --argjson restart "$REBOOT" \
-    '{repo: $repo, branch: $branch, current: $current, latest: $latest, baseKnown: $baseKnown, commits: $commits,
+    '{repo: $repo, branch: $branch, channel: $channel, tag: $tag, signature: {status: $signature, signer: $signer},
+      current: $current, latest: $latest, baseKnown: $baseKnown, commits: $commits,
       files: {added: $added, updated: $updated, conflicts: $conflicts, removed: $removed},
       packages: {add: $packages, droppedFromList: $dropped}, migrations: $migrations, restart: $restart,
       systemChanges: (($added + $updated + $conflicts + $removed + $packages + $migrations) | length),
@@ -237,7 +286,18 @@ fi
 log "Lumen update — $(date)   repository: $REPO ($BRANCH)   dry run: $DRY"
 progress 3 "Downloading the update…"
 fetch
-log "From ${BASE_COMMIT:0:7} to ${TARGET:0:7}"
+log "From ${BASE_COMMIT:0:7} to ${TARGET:0:7}${TAG:+ ($TAG)}$([ "$SIGNATURE" = verified ] && echo " — signed by $SIGNER")"
+
+# a snapshot of the whole system first (Btrfs): one step back if anything below goes wrong
+SNAP=""
+if [ -z "$R" ] && [ -x /usr/bin/lumen-snapshots ] && /usr/bin/lumen-snapshots status >/dev/null 2>&1 && [ -f /etc/snapper/configs/root ]; then
+  progress 5 "Taking a snapshot…"
+  if ((DRY)); then echo "+ lumen-snapshots create"
+  elif SNAP="$(/usr/bin/lumen-snapshots create "Before Lumen update ${TARGET:0:7}" 2>/dev/null)" && [ -n "$SNAP" ]; then
+    log "Snapshot $SNAP taken. To undo this update: sudo lumen-snapshots rollback $SNAP (or pick it in the start-up menu, Lumen snapshots)."
+    die() { echo "@@ERROR $* (Your system from before the update is snapshot $SNAP: sudo lumen-snapshots rollback $SNAP)"; exit 1; }
+  else log "Couldn't take a snapshot (continuing)."; SNAP=""; fi
+fi
 
 if [ -z "$R" ] && ((UPGRADE)); then
   progress 8 "Updating all system packages…"
@@ -298,6 +358,15 @@ fi
 
 progress 88 "Finishing…"
 if [ -z "$R" ]; then
+  # Lumen's package repository ([lumen]): on once it's published and signed, off when it's not
+  if [ -x /usr/bin/lumen-repo ]; then
+    had_repo=0; [ -f /etc/pacman.d/lumen.d/lumen.conf ] && had_repo=1
+    if ((DRY)); then echo "+ lumen-repo sync"; else /usr/bin/lumen-repo sync || log "Lumen's package repository: couldn't turn it on (continuing)."; fi
+    if ! ((had_repo)) && [ -f /etc/pacman.d/lumen.d/lumen.conf ] && ((UPGRADE)); then
+      progress 89 "Updating LiquidDesktop from Lumen's package repository…"
+      run pacman -Syu --noconfirm || log "Updating from Lumen's package repository failed (continuing)."
+    fi
+  fi
   needs '^etc/systemd/|^usr/lib/systemd/' && run systemctl daemon-reload
   if needs '^(etc/mkinitcpio|etc/plymouth/|usr/share/plymouth/|etc/modprobe\.d/)'; then
     progress 90 "Rebuilding the start-up image…"

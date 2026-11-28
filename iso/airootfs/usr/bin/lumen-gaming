@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# lumen-gaming — set Lumen up for games: Steam, GameMode, MangoHud, Gamescope and the 32-bit graphics drivers
+# Steam's games need. Needs the internet (it downloads them, and installs the newest updates with them, since Arch
+# doesn't support installing new packages on top of out-of-date ones).
+#
+#   lumen-gaming status
+#   sudo lumen-gaming enable [--user <name>]     (the installer runs it when "Set up for gaming" is on)
+#
+# --user (default: whoever ran sudo) joins the gamemode group, so GameMode can raise games' priority.
+# With NVIDIA's driver it also gives the shader cache 12 GB (default 1 GB: big games rebuild shaders every launch).
+set -euo pipefail
+die() { echo "lumen-gaming: $*" >&2; exit 1; }
+PKGS=(steam gamemode lib32-gamemode mangohud lib32-mangohud gamescope
+      lib32-mesa lib32-vulkan-radeon lib32-vulkan-intel lib32-pipewire lib32-libpulse)
+PROFILE=/etc/profile.d/lumen-gaming.sh
+
+CMD="${1:-status}"; shift || true
+USER_="${SUDO_USER:-}"
+while [ $# -gt 0 ]; do case "$1" in --user) USER_="${2:?}"; shift ;; *) die "unknown option $1" ;; esac; shift; done
+
+case "$CMD" in
+status)
+  missing=()
+  for p in "${PKGS[@]}"; do pacman -Q "$p" >/dev/null 2>&1 || missing+=("$p"); done
+  if [ ${#missing[@]} = 0 ]; then echo "Gaming is set up."; else echo "Not set up (missing: ${missing[*]}). Set it up: sudo lumen-gaming enable"; exit 1; fi
+  ;;
+enable)
+  [ "$(id -u)" = 0 ] || die "this needs root: sudo lumen-gaming enable"
+  # the 32-bit repository (multilib)
+  if ! grep -q '^\[multilib\]' /etc/pacman.conf; then
+    sed -i '/^#\[multilib\]$/{s/^#//;n;s/^#//}' /etc/pacman.conf
+    grep -q '^\[multilib\]' /etc/pacman.conf || printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >>/etc/pacman.conf
+    echo "Turned on the multilib (32-bit) repository in /etc/pacman.conf."
+  fi
+  pkgs=("${PKGS[@]}")
+  pacman -Q nvidia-utils >/dev/null 2>&1 && pkgs+=(lib32-nvidia-utils)
+  pacman -Syu --noconfirm --needed "${pkgs[@]}"
+  if [ -n "$USER_" ] && [ "$USER_" != root ] && id "$USER_" >/dev/null 2>&1; then
+    usermod -aG gamemode "$USER_" && echo "$USER_ can use GameMode (from the next login)."
+  fi
+  if pacman -Q nvidia-utils >/dev/null 2>&1; then
+    cat >"$PROFILE" <<'EOF'
+# Written by lumen-gaming: a bigger NVIDIA shader cache, kept between launches (games start faster, fewer stutters)
+export __GL_SHADER_DISK_CACHE_SIZE=12000000000
+export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+EOF
+  fi
+  echo "Gaming is set up: Steam is in the app menu. In a game's Steam launch options: gamemoderun %command% (GameMode), mangohud %command% (FPS overlay)$(command -v prime-run >/dev/null && echo ', prime-run %command% (NVIDIA card)')."
+  ;;
+-h|--help|help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
+*) die "unknown command $CMD (see --help)" ;;
+esac

@@ -6,7 +6,18 @@ import { hero, row, toggle, seg, select, note, fmtBytes, alertDialog } from '../
 
 const S = () => state.storage;
 const MIN_ROOT = 15e9;
-const FILESYSTEMS = [['ext4', 'ext4 — reliable and simple (recommended)'], ['btrfs', 'Btrfs — snapshots and compression'], ['xfs', 'XFS — fast with big files']];
+const FILESYSTEMS = [['ext4', 'ext4 — reliable and simple (recommended)'], ['btrfs', 'Btrfs — snapshots: undo any update'], ['xfs', 'XFS — fast with big files']];
+// hibernation needs a swap file as big as the memory (lumen-hibernation), rounded up to whole GiB
+const GIB = 1024 ** 3;
+const hibernateBytes = () => Math.ceil((state.info?.memory || 8 * GIB) / GIB) * GIB;
+const snapshotNote = () => (S().filesystem === 'btrfs'
+  ? note('info', 'With Btrfs, Lumen takes a snapshot of the system before every update and every app installed or removed. If something breaks, start an earlier one from the start-up menu (“Lumen snapshots”) and keep it with “sudo lumen-snapshots rollback”. Your files in /home are never rolled back.')
+  : null);
+function hibernateRow() {
+  const s = S();
+  return row('Allow hibernation', toggle(s.hibernate, (v) => { s.hibernate = v; changed(); }),
+    `Saves everything to the disk and switches off completely, then picks up where you left off. Uses a ${fmtBytes(hibernateBytes())} swap file (the size of the memory). On laptops, closing the lid sleeps first and hibernates after 2 hours.`);
+}
 const COLORS = { efi: '#ff9f0a', boot: '#ffd60a', root: 'var(--accent)', home: '#34c759', other: ['#8e8e93', '#636366', '#aeaeb2', '#48484a'] };
 let loaded = false;
 
@@ -53,8 +64,10 @@ function eraseOptions(redraw) {
     h('div.group',
       row('File system', select(s.filesystem, FILESYSTEMS, (v) => { s.filesystem = v; redraw(); }, { width: '280px' })),
       row('Encrypt the disk', toggle(s.encrypt, (v) => { s.encrypt = v; redraw(); }), 'Asks for a passphrase every time the computer starts. If you forget it, your files can’t be recovered.'),
-      row('Swap in memory (zram)', toggle(s.swap === 'zram', (v) => { s.swap = v ? 'zram' : 'none'; changed(); }), 'Compressed swap that makes the most of your memory. Recommended.')),
+      row('Swap in memory (zram)', toggle(s.swap === 'zram', (v) => { s.swap = v ? 'zram' : 'none'; changed(); }), 'Compressed swap that makes the most of your memory. Recommended.'),
+      hibernateRow()),
     pass,
+    snapshotNote(),
   ];
 }
 
@@ -83,10 +96,12 @@ function manualOptions(d, redraw) {
     d.parts.length ? h('div.group', { style: { overflowX: 'auto' } }, table) : note('warn', 'This disk has no partitions. Choose “Erase Disk”, or make some with the partition editor.'),
     h('div.group-title', 'Options'),
     h('div.group',
-      row('File system for Lumen', select(s.filesystem, FILESYSTEMS, (v) => { s.filesystem = v; changed(); }, { width: '280px' }), 'The partition used for Lumen is always formatted.'),
+      row('File system for Lumen', select(s.filesystem, FILESYSTEMS, (v) => { s.filesystem = v; redraw(); }, { width: '280px' }), 'The partition used for Lumen is always formatted.'),
       efiPart ? row('Format the EFI partition', toggle(s.formatEfi, (v) => { s.formatEfi = v; changed(); }), efiPart.fstype === 'vfat' ? 'Leave this off if another system (like Windows) starts from it.' : 'It isn’t FAT32 yet, so it has to be formatted.') : null,
       homePart ? row('Format the home partition', toggle(s.formatHome, (v) => { s.formatHome = v; changed(); }), s.formatHome ? 'Everything on it is erased.' : 'Files on it are kept.') : null,
-      row('Swap in memory (zram)', toggle(s.swap === 'zram', (v) => { s.swap = v ? 'zram' : 'none'; changed(); }))),
+      row('Swap in memory (zram)', toggle(s.swap === 'zram', (v) => { s.swap = v ? 'zram' : 'none'; changed(); })),
+      hibernateRow()),
+    snapshotNote(),
   ];
 }
 
@@ -99,11 +114,13 @@ export default {
     if (s.mode === 'erase') {
       if (s.encrypt && s.passphrase.length < 8) return 'The passphrase needs at least 8 characters.';
       if (s.encrypt && s.passphrase !== s.passphrase2) return 'The passphrases don’t match.';
+      if (s.hibernate && d.size < MIN_ROOT + hibernateBytes() + 2 * GIB) return `This disk is too small for hibernation (it needs ${fmtBytes(MIN_ROOT + hibernateBytes() + 2 * GIB)}).`;
       return null;
     }
     const root = partOf(s.root);
     if (!root) return 'Choose a partition to use for Lumen.';
     if (root.size < MIN_ROOT) return `The partition for Lumen needs at least ${fmtBytes(MIN_ROOT)}.`;
+    if (s.hibernate && root.size < MIN_ROOT + hibernateBytes() + 2 * GIB) return `With hibernation, the partition for Lumen needs at least ${fmtBytes(MIN_ROOT + hibernateBytes() + 2 * GIB)}.`;
     if (state.info?.uefi && !s.efi) return 'Choose an EFI system partition (this computer starts with UEFI).';
     const efi = partOf(s.efi);
     if (efi && efi.size < 100e6) return 'The EFI partition is too small (it needs 100 MB or more).';
@@ -147,7 +164,8 @@ export default {
           } }, 'Open Partition Editor…') : null));
       const d = disk();
       if (!d) return;
-      wrap.append(
+      // filter(Boolean): the DOM's append would write a null (a note that doesn't apply) as the text "null"
+      wrap.append(...[
         h('div.group-title', 'How to Install'),
         h('div.group', row(h('span', 'Installation type'), seg(s.mode, [['erase', 'Erase Disk'], ['manual', 'Use Existing Partitions']], (v) => { s.mode = v; if (v === 'manual') s.encrypt = false; redraw(); }),
           s.mode === 'erase' ? 'Lumen gets the whole disk. Best for a new or spare disk.' : 'Choose partitions yourself — for example next to Windows. Make room first with the partition editor.')),
@@ -155,7 +173,7 @@ export default {
         layoutPreview(d),
         ...(s.mode === 'erase' ? eraseOptions(redraw) : manualOptions(d, redraw)),
         s.mode === 'erase' ? note('danger', `Everything on “${d.model}” (${fmtBytes(d.size)}) will be erased${d.parts.length ? ` — including ${d.parts.length} partition${d.parts.length === 1 ? '' : 's'}` : ''}. Back up anything you want to keep.`) : null,
-      );
+      ].filter(Boolean));
     };
     draw();
     if (!loaded) reload();

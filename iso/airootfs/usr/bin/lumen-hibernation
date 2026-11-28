@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# lumen-hibernation — hibernation: save everything to disk and switch off completely, then pick up where you left off.
+#
+#   lumen-hibernation status
+#   sudo lumen-hibernation enable [--size <GiB>] [--no-bootloader]
+#   sudo lumen-hibernation disable [--no-bootloader]
+#
+# zram (swap in memory) can't hold a hibernation image, so this adds a swap file on disk, as big as the memory:
+# /swap/swapfile in its own Btrfs subvolume @swap (never in a snapshot), or /swapfile on ext4 / XFS. It has a lower
+# priority than zram, so it's only used for hibernating or when memory is really full. The kernel learns where
+# it is from resume= / resume_offset= on its command line (GRUB_CMDLINE_LINUX in /etc/default/grub); the
+# systemd start-up image does the rest. On laptops, closing the lid on battery sleeps first and hibernates after
+# 2 hours (suspend-then-hibernate), so a sleeping laptop never runs flat.
+# The installer runs "enable --no-bootloader" (it runs grub-mkconfig itself).
+set -euo pipefail
+export LC_ALL=C.UTF-8
+
+die() { echo "lumen-hibernation: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "this needs root: sudo lumen-hibernation $CMD"; }
+in_chroot() { systemd-detect-virt --chroot >/dev/null 2>&1; }
+is_laptop() {
+  case "$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)" in 8|9|10|11|14|30|31|32) return 0 ;; esac
+  for b in /sys/class/power_supply/*; do [ "$(cat "$b/type" 2>/dev/null)" = Battery ] && [ "$(cat "$b/scope" 2>/dev/null)" != Device ] && return 0; done
+  return 1
+}
+GRUB=/etc/default/grub
+LOGIND=/etc/systemd/logind.conf.d/lumen-hibernate.conf
+SLEEP=/etc/systemd/sleep.conf.d/lumen-hibernate.conf
+# GRUB_CMDLINE_LINUX without resume= / resume_offset=, plus the arguments given
+set_cmdline() {
+  [ -f "$GRUB" ] || return 0
+  local cur new
+  cur="$(sed -n 's/^GRUB_CMDLINE_LINUX="\(.*\)"$/\1/p' "$GRUB" | tail -1)"
+  new="$(printf '%s\n' $cur | grep -Ev '^(resume|resume_offset)=' | xargs || true)"
+  new="$(echo "$new $*" | xargs)"
+  if grep -q '^GRUB_CMDLINE_LINUX=' "$GRUB"; then sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"$new\"|" "$GRUB"
+  else echo "GRUB_CMDLINE_LINUX=\"$new\"" >>"$GRUB"; fi
+}
+swapfile() { if [ "$(findmnt -no FSTYPE / 2>/dev/null)" = btrfs ]; then echo /swap/swapfile; else echo /swapfile; fi; }
+
+CMD="${1:-status}"; shift || true
+SIZE="" BOOTLOADER=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --size) SIZE="${2:?}"; shift ;;
+    --no-bootloader) BOOTLOADER=0 ;;
+    *) die "unknown option $1" ;;
+  esac
+  shift
+done
+
+case "$CMD" in
+status)
+  F="$(swapfile)"
+  if [ -f "$F" ] && grep -q 'resume_offset=' "$GRUB" 2>/dev/null; then
+    echo "Hibernation is on: $F ($(du -h --apparent-size "$F" | cut -f1))$([ -f "$LOGIND" ] && echo ', lid: sleep, then hibernate after 2 hours')."
+  else
+    echo "Hibernation is off. Turn it on: sudo lumen-hibernation enable"; exit 1
+  fi
+  ;;
+
+enable)
+  need_root
+  FS="$(findmnt -no FSTYPE / 2>/dev/null || true)"
+  case "$FS" in btrfs|ext4|xfs) ;; overlay) die "this is a snapshot started from the start-up menu; nothing here is kept." ;; *) die "hibernation isn't supported on ${FS:-this file system}." ;; esac
+  RAM_GIB=$(( ($(awk '/^MemTotal:/ {print $2}' /proc/meminfo) + 1048575) / 1048576 ))
+  SIZE="${SIZE:-$RAM_GIB}"
+  [[ "$SIZE" =~ ^[0-9]+$ ]] && [ "$SIZE" -ge 1 ] || die "--size takes a number of GiB."
+  F="$(swapfile)"
+  if [ ! -f "$F" ]; then
+    FREE_GIB=$(( $(df --output=avail -B1 / | tail -1) / 1073741824 ))
+    [ "$FREE_GIB" -ge $((SIZE + 5)) ] || die "not enough free space: a ${SIZE} GiB swap file needs $((SIZE + 5)) GiB free, there are ${FREE_GIB} GiB."
+  fi
+  DEV="$(findmnt -no SOURCE / | sed 's/\[.*\]$//')"
+  if [ "$FS" = btrfs ]; then
+    # its own subvolume: swap files can't be in a snapshotted subvolume
+    if ! mountpoint -q /swap; then
+      TOP="$(mktemp -d /tmp/lumen-btrfs.XXXXXX)"
+      mount -o subvolid=5 "$DEV" "$TOP"
+      [ -d "$TOP/@swap" ] || btrfs subvolume create "$TOP/@swap" >/dev/null
+      umount "$TOP"; rmdir "$TOP"
+      mkdir -p /swap
+      grep -qE '^[^#]*[[:space:]]/swap[[:space:]]' /etc/fstab \
+        || printf '# Written by lumen-hibernation\nUUID=%s\t/swap\tbtrfs\trw,noatime,subvol=/@swap\t0 0\n' "$(blkid -s UUID -o value "$DEV")" >>/etc/fstab
+      mount /swap
+    fi
+    [ -f "$F" ] || { echo "Making a ${SIZE} GiB swap file…"; btrfs filesystem mkswapfile --size "${SIZE}g" --uuid clear "$F" >/dev/null; }
+    OFFSET="$(btrfs inspect-internal map-swapfile -r "$F")"
+  else
+    [ -f "$F" ] || { echo "Making a ${SIZE} GiB swap file…"; mkswap -U clear --size "${SIZE}G" --file "$F" >/dev/null; }
+    OFFSET="$(filefrag -v "$F" | awk '$1 == "0:" { sub(/\.\.$/, "", $4); print $4; exit }')"
+  fi
+  [[ "$OFFSET" =~ ^[0-9]+$ ]] || die "couldn't find where $F starts on the disk."
+  chmod 600 "$F"
+  UUID_="$(blkid -s UUID -o value "$DEV")"
+  [ -n "$UUID_" ] || die "can't find the file system's UUID."
+  # pri=0: zram (priority 100) is used first
+  grep -qE "^$F[[:space:]]" /etc/fstab || printf '%s\tnone\tswap\tdefaults,pri=0\t0 0\n' "$F" >>/etc/fstab
+  in_chroot || swapon --priority 0 "$F" 2>/dev/null || true
+  set_cmdline "resume=UUID=$UUID_" "resume_offset=$OFFSET"
+  mkdir -p "$(dirname "$SLEEP")"
+  cat >"$SLEEP" <<'EOF'
+# Written by lumen-hibernation: sleep, then hibernate after 2 hours (lid closed on battery, see logind below)
+[Sleep]
+AllowHibernation=yes
+AllowSuspendThenHibernate=yes
+HibernateDelaySec=2h
+EOF
+  if is_laptop; then
+    mkdir -p "$(dirname "$LOGIND")"
+    cat >"$LOGIND" <<'EOF'
+# Written by lumen-hibernation: closing the lid on battery sleeps, then hibernates after 2 hours (sleep.conf.d)
+[Login]
+HandleLidSwitch=suspend-then-hibernate
+HandleLidSwitchExternalPower=suspend
+EOF
+  fi
+  ((BOOTLOADER)) && grub-mkconfig -o /boot/grub/grub.cfg
+  echo "Hibernation is on ($F, ${SIZE} GiB). It works from the next start-up."
+  ;;
+
+disable)
+  need_root
+  for F in /swap/swapfile /swapfile; do
+    [ -f "$F" ] || continue
+    in_chroot || swapoff "$F" 2>/dev/null || true
+    sed -i "\|^$F[[:space:]]|d" /etc/fstab
+    rm -f "$F"
+  done
+  rm -f "$LOGIND" "$SLEEP"
+  set_cmdline
+  ((BOOTLOADER)) && grub-mkconfig -o /boot/grub/grub.cfg
+  echo "Hibernation is off."
+  ;;
+
+-h|--help|help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+*) die "unknown command $CMD (see --help)" ;;
+esac

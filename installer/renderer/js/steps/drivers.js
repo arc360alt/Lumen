@@ -95,6 +95,14 @@ export default {
         wrap.append(note('info', `${[...new Set(others.map((g) => VENDOR[g.kind].label))].join(' and ')} graphics are ready out of the box: Lumen includes Mesa with Vulkan and hardware video decoding, kept up to date with the rest of the system.`));
       }
 
+      wrap.append(
+        h('div.group-title', 'Gaming'),
+        h('div.group', row('Set up for gaming', toggle(state.gaming, (v) => { state.gaming = v; changed(); draw(); }),
+          `Steam, GameMode, MangoHud, Gamescope and the 32-bit graphics drivers games need${p.nvidia ? ' (NVIDIA’s too)' : ''}. Downloaded while installing, with the newest updates.`)),
+      );
+      // (the DOM's append writes null as the text "null", so only append the note when there is one)
+      if (state.gaming && !TEST) wrap.append(note('warn', 'Gaming is downloaded while installing: connect to the internet first. Without it, Lumen installs anyway; set it up later with “sudo lumen-gaming enable”.'));
+
       if (!p.nvidiaCards.length) {
         wrap.append(
           h('div.group-title', 'Other Options'),

@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# lumen-snapshots — snapshots of the system on Btrfs (snapper), and going back to one.
+#
+#   lumen-snapshots status                         set up or not (exit code 0 = set up); no root needed
+#   lumen-snapshots list                           the snapshots
+#   sudo lumen-snapshots create "<description>"    take one now (prints its number)
+#   sudo lumen-snapshots rollback <number>         make that snapshot the system, from the next start-up on
+#   sudo lumen-snapshots cleanup                   delete the systems kept by earlier rollbacks
+#   sudo lumen-snapshots setup [--no-rebuild]      set snapshots up (the installer and update step 0003 run it)
+#
+# How it works: the system is the Btrfs subvolume @, snapshots live in @snapshots (mounted at /.snapshots).
+# snapper takes one before and after every pacman transaction (snap-pac) and Software Update takes one before
+# every Lumen update. grub-btrfs lists them in the start-up menu ("Lumen snapshots"). A snapshot started from
+# there runs with a temporary writable layer (systemd.volatile=overlay, the lumen-snapshots initramfs hook), so
+# nothing you do in it is kept: check that things work, then run "sudo lumen-snapshots rollback <number>".
+# /home, /var/log, the package cache and /swap are their own subvolumes: never in a snapshot, never rolled back.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+
+die() { echo "lumen-snapshots: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "this needs root: sudo lumen-snapshots $CMD"; }
+in_chroot() { systemd-detect-virt --chroot >/dev/null 2>&1; }
+snapper_() { snapper --no-dbus -c root "$@"; }
+# the Btrfs device behind a mount point ("/dev/nvme0n1p2[/@]" → "/dev/nvme0n1p2")
+btrfs_dev() { local m; for m in "$@"; do
+  [ "$(findmnt -no FSTYPE "$m" 2>/dev/null)" = btrfs ] && { findmnt -no SOURCE "$m" | sed 's/\[.*\]$//'; return 0; }
+done; return 1; }
+TOP=""
+mount_top() { TOP="$(mktemp -d /tmp/lumen-btrfs.XXXXXX)"; mount -o subvolid=5 "$1" "$TOP"; trap 'umount "$TOP" 2>/dev/null; rmdir "$TOP" 2>/dev/null || true' EXIT; }
+# KEY="value" in a shell-style config file (replaces a commented-out default, or adds the line)
+setkv() {
+  if grep -qE "^#?[[:space:]]*$2=" "$1"; then sed -i -E "s|^#?[[:space:]]*$2=.*|$2=\"$3\"|" "$1"; else printf '%s="%s"\n' "$2" "$3" >>"$1"; fi
+}
+is_setup() { [ "$(findmnt -no FSTYPE / 2>/dev/null)" = btrfs ] && [ -f /etc/snapper/configs/root ] && mountpoint -q /.snapshots; }
+
+CMD="${1:-status}"; shift || true
+case "$CMD" in
+status)
+  if is_setup; then echo "Snapshots are on: $(find /.snapshots -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l) kept in /.snapshots."; exit 0; fi
+  [ "$(findmnt -no FSTYPE / 2>/dev/null)" = overlay ] && { echo "Started from a snapshot: nothing done here is kept. To keep it: sudo lumen-snapshots rollback <number>"; exit 0; }
+  [ "$(findmnt -no FSTYPE / 2>/dev/null)" = btrfs ] && { echo "Snapshots aren't set up yet: sudo lumen-snapshots setup"; exit 1; }
+  echo "Snapshots need Btrfs; this system is on $(findmnt -no FSTYPE / 2>/dev/null || echo "an unknown file system")."; exit 1
+  ;;
+
+list)
+  [ -f /etc/snapper/configs/root ] || die "snapshots aren't set up."
+  if [ "$(id -u)" = 0 ]; then snapper_ list; else snapper -c root list; fi
+  ;;
+
+create)
+  need_root
+  is_setup || die "snapshots aren't set up."
+  snapper_ create --print-number --cleanup-algorithm number --userdata important=yes -d "${1:-Taken by hand}"
+  ;;
+
+setup)
+  need_root
+  REBUILD=1; [ "${1:-}" = --no-rebuild ] && REBUILD=0
+  fs="$(findmnt -no FSTYPE / 2>/dev/null || true)"
+  [ "$fs" = btrfs ] || { echo "The system is on ${fs:-an unknown file system}, not Btrfs: no snapshots."; exit 0; }
+  command -v snapper >/dev/null || die "snapper isn't installed (sudo pacman -S snapper snap-pac grub-btrfs inotify-tools)."
+  DEV="$(btrfs_dev /)"
+  UUID_="$(blkid -s UUID -o value "$DEV")"
+  # 1. @snapshots, mounted at /.snapshots (outside @, so rolling back @ never loses the snapshots)
+  if ! mountpoint -q /.snapshots; then
+    mount_top "$DEV"
+    [ -d "$TOP/@snapshots" ] || btrfs subvolume create "$TOP/@snapshots" >/dev/null
+    if [ -e /.snapshots ]; then
+      # a nested .snapshots subvolume made by "snapper create-config": empty ones are replaced
+      [ -z "$(ls -A /.snapshots)" ] || die "/.snapshots already has something in it; move it away first."
+      btrfs subvolume show /.snapshots >/dev/null 2>&1 && btrfs subvolume delete /.snapshots >/dev/null || rmdir /.snapshots
+    fi
+    mkdir -p /.snapshots
+    grep -qE '^[^#]*[[:space:]]/\.snapshots[[:space:]]' /etc/fstab \
+      || printf '# Written by lumen-snapshots\nUUID=%s\t/.snapshots\tbtrfs\trw,noatime,compress=zstd:1,subvol=/@snapshots\t0 0\n' "$UUID_" >>/etc/fstab
+    mount /.snapshots
+  fi
+  chmod 750 /.snapshots
+  # 2. snapper: only numbered snapshots (pacman, updates), the last 10 (5 marked important) kept
+  if [ ! -f /etc/snapper/configs/root ]; then
+    install -Dm640 /usr/share/snapper/config-templates/default /etc/snapper/configs/root
+  fi
+  C=/etc/snapper/configs/root
+  setkv "$C" SUBVOLUME /
+  setkv "$C" FSTYPE btrfs
+  setkv "$C" ALLOW_GROUPS wheel
+  setkv "$C" SYNC_ACL yes
+  setkv "$C" TIMELINE_CREATE no
+  setkv "$C" NUMBER_CLEANUP yes
+  setkv "$C" NUMBER_LIMIT 10
+  setkv "$C" NUMBER_LIMIT_IMPORTANT 5
+  [ -f /etc/conf.d/snapper ] || printf 'SNAPPER_CONFIGS=""\n' >/etc/conf.d/snapper
+  grep -qE '^SNAPPER_CONFIGS="([^"]* )?root( [^"]*)?"' /etc/conf.d/snapper || {
+    cur="$(sed -n 's/^SNAPPER_CONFIGS="\(.*\)"/\1/p' /etc/conf.d/snapper)"
+    setkv /etc/conf.d/snapper SNAPPER_CONFIGS "$(echo "root $cur" | xargs)"
+  }
+  # 3. the start-up menu: a "Lumen snapshots" submenu, each started with a temporary writable layer
+  if [ -f /etc/default/grub-btrfs/config ]; then
+    setkv /etc/default/grub-btrfs/config GRUB_BTRFS_SUBMENUNAME "Lumen snapshots"
+    setkv /etc/default/grub-btrfs/config GRUB_BTRFS_SNAPSHOT_KERNEL_PARAMETERS "systemd.volatile=overlay"
+  fi
+  # the initramfs part of that layer (systemd-based start-up images only; Lumen's always are)
+  if cat /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null | grep -qE '^[[:space:]]*HOOKS(\+)?=.*\bsystemd\b'; then
+    printf '# Written by lumen-snapshots: starting snapshots from the start-up menu (systemd.volatile=overlay)\nHOOKS+=(lumen-snapshots)\n' \
+      >/etc/mkinitcpio.conf.d/30-lumen-snapshots.conf
+  fi
+  systemctl enable snapper-cleanup.timer grub-btrfsd.service >/dev/null 2>&1 || true
+  in_chroot || systemctl start snapper-cleanup.timer grub-btrfsd.service >/dev/null 2>&1 || true
+  if ((REBUILD)); then
+    mkinitcpio -P
+    grub-mkconfig -o /boot/grub/grub.cfg
+  fi
+  echo "Snapshots are set up: one before and after every package change and before every Lumen update."
+  ;;
+
+rollback)
+  need_root
+  N="${1:-}"
+  [[ "$N" =~ ^[0-9]+$ ]] || die "which snapshot? (lumen-snapshots list shows the numbers)"
+  DEV="$(btrfs_dev /.snapshots /var/log /)" || die "can't find the Btrfs file system."
+  mount_top "$DEV"
+  SNAP="$TOP/@snapshots/$N/snapshot"
+  [ -d "$SNAP" ] || die "there's no snapshot $N."
+  [ -d "$TOP/@" ] || die "there's no @ subvolume; this system wasn't set up by Lumen."
+  STAMP="$(date +%Y-%m-%d_%H%M%S)"
+  # the system you have now is kept (renamed), and a writable copy of the snapshot becomes @
+  mv "$TOP/@" "$TOP/@before-rollback-$STAMP"
+  btrfs subvolume snapshot "$SNAP" "$TOP/@" >/dev/null
+  echo "Snapshot $N is the system from the next start-up."
+  # the kernel: when /boot is the EFI partition it isn't in the snapshot, so put the snapshot's kernel and a
+  # matching start-up image there (a snapshot from before a kernel update needs the older kernel)
+  if [ "$(findmnt -no FSTYPE /boot 2>/dev/null)" = vfat ]; then
+    echo "Putting the snapshot's kernel in /boot…"
+    NEW="$(mktemp -d /tmp/lumen-rollback.XXXXXX)"
+    mount -o subvol=@ "$DEV" "$NEW"
+    mount --bind /boot "$NEW/boot"
+    for m in "$NEW"/usr/lib/modules/*/; do
+      [ -f "$m/pkgbase" ] && [ -f "$m/vmlinuz" ] && install -Dm644 "$m/vmlinuz" "/boot/vmlinuz-$(cat "$m/pkgbase")"
+    done
+    arch-chroot "$NEW" mkinitcpio -P >/dev/null || echo "Warning: rebuilding the start-up image failed; the snapshot may not start." >&2
+    umount "$NEW/boot"; umount "$NEW"; rmdir "$NEW"
+  fi
+  echo "Restart to use it. The system you had is kept as @before-rollback-$STAMP; delete it when you no longer need it: sudo lumen-snapshots cleanup"
+  ;;
+
+cleanup)
+  need_root
+  DEV="$(btrfs_dev /.snapshots /var/log /)" || die "can't find the Btrfs file system."
+  mount_top "$DEV"
+  n=0
+  for d in "$TOP"/@before-rollback-*; do
+    [ -d "$d" ] || continue
+    btrfs subvolume delete -R "$d" >/dev/null && { echo "deleted $(basename "$d")"; n=$((n + 1)); }
+  done
+  echo "$n old system(s) deleted."
+  ;;
+
+-h|--help|help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+*) die "unknown command $CMD (see --help)" ;;
+esac

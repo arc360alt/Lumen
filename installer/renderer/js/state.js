@@ -11,7 +11,7 @@ export const state = {
   timezone: '',
   keyboard: { layout: 'us', variant: '' },
   storage: {
-    mode: 'erase', disk: '', filesystem: 'ext4', swap: 'zram', encrypt: false, passphrase: '', passphrase2: '',
+    mode: 'erase', disk: '', filesystem: 'ext4', swap: 'zram', hibernate: false, encrypt: false, passphrase: '', passphrase2: '',
     root: '', efi: '', formatEfi: false, home: '', formatHome: false,
   },
   user: { fullName: '', username: '', password: '', password2: '', autologin: false, avatarColor: 0, avatar: '' },
@@ -20,6 +20,7 @@ export const state = {
   // graphics: hw = main/system.js gpus(); nvidia = 'nvidia' | 'nouveau' (null until the cards are known)
   drivers: { hw: null, nvidia: null, forceNvidia: false, prime: true, redraw: null },
   root: 'locked',             // locked (use sudo, like macOS) | same (root gets the same password)
+  gaming: false,              // Steam, GameMode, MangoHud, 32-bit drivers (lumen-gaming; needs the internet)
   disks: [],
 };
 export const events = new Emitter();
@@ -32,13 +33,14 @@ export function installConfig() {
     locale: state.locale, timezone: state.timezone, keyboard: { ...state.keyboard }, hostname: state.hostname,
     user: { fullName: state.user.fullName.trim(), username: state.user.username, password: state.user.password, autologin: state.user.autologin, avatar: state.user.avatar },
     root: state.root,
+    gaming: state.gaming,
     drivers: (({ nvidia, hybrid, laptop, nvidiaCards }) => ({ nvidia, hybrid, laptop, prime: hybrid && state.drivers.prime,
       // nouveau drives the screen (no Intel/AMD chip next to the NVIDIA card): draw in software, OpenGL on nouveau
       // shows only black on recent cards
       softwareGl: !nvidia && nvidiaCards.length > 0 && !state.drivers.hw?.hybrid }))(driverPlan()),
     storage: s.mode === 'erase'
-      ? { mode: 'erase', disk: s.disk, filesystem: s.filesystem, swap: s.swap, encrypt: s.encrypt, passphrase: s.encrypt ? s.passphrase : '' }
-      : { mode: 'manual', root: s.root, efi: s.efi, formatEfi: s.formatEfi, home: s.home, formatHome: s.formatHome, filesystem: s.filesystem, swap: s.swap },
+      ? { mode: 'erase', disk: s.disk, filesystem: s.filesystem, swap: s.swap, hibernate: s.hibernate, encrypt: s.encrypt, passphrase: s.encrypt ? s.passphrase : '' }
+      : { mode: 'manual', root: s.root, efi: s.efi, formatEfi: s.formatEfi, home: s.home, formatHome: s.formatHome, filesystem: s.filesystem, swap: s.swap, hibernate: s.hibernate },
   };
 }
 

@@ -1,0 +1,42 @@
+# Lumen's package repository ([lumen]): rebuilds liquid-desktop-git from LiquidDesktop's newest commit every night,
+# signs it and publishes it to the "packages" release (tools/publish-repo.sh). Does nothing until the repository
+# has a LUMEN_SIGNING_KEY secret: the armored private key (gpg --export-secret-keys --armor <fingerprint>) of the
+# key in iso/airootfs/usr/share/lumen/keys, without a passphrase (or make a separate signing subkey for it).
+name: Lumen packages
+on:
+  schedule:
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Check for the signing key
+        id: key
+        env:
+          KEY: ${{ secrets.LUMEN_SIGNING_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then echo "::notice::No LUMEN_SIGNING_KEY secret, so nothing is published."; echo "ok=0" >>"$GITHUB_OUTPUT"
+          else echo "ok=1" >>"$GITHUB_OUTPUT"; fi
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.ok == '1'
+      - name: Build tools
+        if: steps.key.outputs.ok == '1'
+        run: pacman -Syu --noconfirm --needed git npm nodejs meson wayland-protocols wlroots0.20 wayland libxkbcommon libxcb pkgconf github-cli gnupg
+      - name: Build, sign and publish
+        if: steps.key.outputs.ok == '1'
+        env:
+          KEY: ${{ secrets.LUMEN_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # makepkg refuses to run as root
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          git config --system --add safe.directory '*'
+          printf '%s\n' "$KEY" | sudo -u builder gpg --batch --import
+          FPR="$(sudo -u builder gpg --with-colons --list-secret-keys | awk -F: '$1 == "sec" { s = 1; next } s && $1 == "fpr" { print $10; exit }')"
+          sudo -u builder env GH_TOKEN="$GH_TOKEN" LUMEN_SIGN_KEY="$FPR" LUMEN_GH_REPO="$GITHUB_REPOSITORY" \
+            bash "$GITHUB_WORKSPACE/tools/publish-repo.sh"

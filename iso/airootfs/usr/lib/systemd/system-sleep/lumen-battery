@@ -1,0 +1,3 @@
+#!/bin/sh
+# Lumen: some laptops forget the battery charge limit while asleep; set it again after waking up.
+[ "$1" = post ] && [ -x /usr/bin/lumen-battery ] && /usr/bin/lumen-battery apply || true

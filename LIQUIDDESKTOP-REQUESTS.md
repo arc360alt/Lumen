@@ -139,3 +139,49 @@ is probably the real cause. If the system resumes but the *desktop* stays black,
 **Ask:** listen for resume (logind's `PrepareForSleep(false)` on D-Bus, or Electron's `powerMonitor` `resume`) and then
 redraw: restart picom if it died or stopped drawing, and repaint the shell windows. Lock the screen *before* sleep
 (`PrepareForSleep(true)`, with a logind delay inhibitor) rather than after resume, so the desktop isn't seen unlocked.
+
+## 12. Hibernate, and sleep-then-hibernate
+
+Lumen can now hibernate (`lumen-hibernation`: a swap file plus `resume=` on the kernel command line). On laptops,
+logind closes the lid with `suspend-then-hibernate` (`/etc/systemd/logind.conf.d/lumen-hibernate.conf`), so sleep
+turns into hibernation after 2 hours. That only applies while LD leaves the lid to logind (lid choice "sleep" in
+`main/idle.js`).
+
+**Ask:**
+- In the  menu / power options, show **Hibernate** when logind's `CanHibernate()` returns `yes`.
+- When LD sends the computer to sleep itself (the menu, the lid choices it handles, idle), call
+  `SuspendThenHibernate()` instead of `Suspend()` when `CanSuspendThenHibernate()` is `yes`.
+- A Settings › Battery switch that runs `pkexec lumen-hibernation enable|disable` (or the sudo prompt the updater uses),
+  shown when `lumen-hibernation` exists. `lumen-hibernation status` exits with 0 when it's on.
+
+## 13. Battery charge limit in Settings › Battery
+
+`lumen-battery limit <50-100>` / `off` / `status` stops charging at a level (exact thresholds through
+`charge_control_end_threshold`, or Lenovo's fixed ~80% Long Life / conservation mode). It's stored in
+`/etc/lumen/battery.conf` (`CHARGE_LIMIT=`) and applied at start-up and after sleep.
+
+**Ask:** an "Optimised charging: stop at [80%]" control in Settings › Battery when the laptop supports it. Supported means
+some `/sys/class/power_supply/BAT*/charge_control_end_threshold`, a `charge_types` listing `Long_Life`, or
+`/sys/bus/platform/drivers/ideapad_acpi/*/conservation_mode`. For a fixed-level laptop, show an on/off switch instead
+of a slider. The control runs `lumen-battery limit N` / `off` as root.
+
+## 14. Snapshots: a "Restore" view
+
+On Btrfs, Lumen snapshots the system before every package change and every update (`lumen-snapshots`, snapper).
+
+**Ask:** a Settings › General › **Restore** pane (or a Time Machine-style app). It would list
+`snapper -c root list` (allowed for the wheel group without root), offer *Restore this snapshot…*
+(`lumen-snapshots rollback <n>`, then a restart prompt) and *Delete old systems* (`lumen-snapshots cleanup`).
+When the session runs from a snapshot (`findmnt -no FSTYPE /` is `overlay`), show a banner: "You're using a snapshot
+from <date>. Changes aren't kept. [Restore it] [Restart]".
+
+## 15. Thunderbolt and screen rotation
+
+Lumen now ships `bolt` (Thunderbolt device authorization) and `iio-sensor-proxy` (accelerometer and ambient light,
+over D-Bus `net.hadess.SensorProxy`).
+
+**Ask:**
+- When `boltctl` reports a new device that needs authorizing, show a notification ("Allow this Thunderbolt
+  dock?" → `boltctl enroll --policy auto <uuid>`).
+- On 2-in-1s, rotate the screen with the accelerometer (xrandr in the X11 session, behind a Displays setting).
+  Optionally, adjust brightness from the light sensor.

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# The background services every Lumen computer runs, plus the ones its hardware needs. Safe to run again.
+# The installer runs it in the new system; update step 0002 runs it (with --now) on computers installed before.
+#
+#   /usr/lib/lumen/enable-services [--now]
+#
+#   power-profiles-daemon   power modes (Settings › Battery)               unless TLP is in charge
+#   cups.socket             printing, started when something prints
+#   avahi-daemon            finds network printers and .local names (with nss-mdns)
+#   fstrim.timer            weekly TRIM for SSDs
+#   paccache.timer          keeps only the last 3 versions of each package in pacman's cache
+#   reflector.timer         refreshes the list of package mirrors every week
+#   systemd-oomd            stops a runaway app before the computer freezes (/etc/systemd/system/*/10-lumen-oomd.conf)
+#   laptops: lumen-battery.service (charge limit), and thermald on Intel (keeps it cool without throttling hard)
+set -uo pipefail
+NOW=""; [ "${1:-}" = --now ] && NOW=--now
+systemd-detect-virt --chroot >/dev/null 2>&1 && NOW=""
+have() { [ -e "/usr/lib/systemd/system/$1" ] || [ -e "/etc/systemd/system/$1" ]; }
+en() {
+  local u
+  for u; do
+    if have "$u"; then systemctl enable $NOW "$u" >/dev/null 2>&1 && echo "enabled   $u" || echo "couldn't enable $u"
+    else echo "skipped   $u (not installed)"; fi
+  done
+}
+is_laptop() {
+  case "$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)" in 8|9|10|11|14|30|31|32) return 0 ;; esac
+  for b in /sys/class/power_supply/*; do [ "$(cat "$b/type" 2>/dev/null)" = Battery ] && [ "$(cat "$b/scope" 2>/dev/null)" != Device ] && return 0; done
+  return 1
+}
+
+systemctl is-enabled tlp.service >/dev/null 2>&1 || en power-profiles-daemon.service
+en cups.socket avahi-daemon.service fstrim.timer paccache.timer reflector.timer systemd-oomd.service
+if is_laptop; then
+  en lumen-battery.service
+  grep -qm1 GenuineIntel /proc/cpuinfo && en thermald.service
+fi
+
+# .local names through Avahi (nss-mdns): before systemd-resolved, which leaves mDNS to Avahi (resolved.conf.d)
+if [ -f /usr/lib/libnss_mdns_minimal.so.2 ] && [ -f /etc/nsswitch.conf ] && ! grep -qE '^hosts:.*mdns' /etc/nsswitch.conf; then
+  sed -i -E '/^hosts:/{s/ resolve/ mdns_minimal [NOTFOUND=return] resolve/;t;s/ dns/ mdns_minimal [NOTFOUND=return] dns/}' /etc/nsswitch.conf
+  grep -qE '^hosts:.*mdns' /etc/nsswitch.conf && echo "nsswitch: .local names through Avahi"
+fi
+[ -n "$NOW" ] && systemctl try-restart systemd-resolved.service >/dev/null 2>&1
+exit 0

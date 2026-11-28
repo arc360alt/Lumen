@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# lumen-battery — keep a laptop's battery from charging all the way, so it lasts more years.
+#
+#   lumen-battery status
+#   sudo lumen-battery limit <50-100>     stop charging at that level (e.g. 80)
+#   sudo lumen-battery off                charge to 100% again
+#   lumen-battery apply                   (lumen-battery.service, at start-up and after sleep) set what's chosen;
+#                                         with no limit chosen it changes nothing
+#
+# The setting is CHARGE_LIMIT= in /etc/lumen/battery.conf. What the laptop supports decides how it's done:
+#   charge_control_end_threshold  ThinkPad, ASUS, Dell, Framework, Huawei, LG, Samsung…: the exact level
+#   charge_types Long_Life        newer kernels for Lenovo IdeaPad / Legion (ideapad-laptop): a fixed level (~80%);
+#                                 "off" sets Standard (Fast = Rapid Charge is left to you)
+#   conservation_mode             older kernels for Lenovo IdeaPad / Legion: the same fixed level
+set -euo pipefail
+CONF=/etc/lumen/battery.conf
+die() { echo "lumen-battery: $*" >&2; exit 1; }
+limit() { { sed -n 's/^CHARGE_LIMIT=//p' "$CONF" 2>/dev/null || true; } | tr -d '"' | tail -1; }
+batteries() { for b in /sys/class/power_supply/*; do [ "$(cat "$b/type" 2>/dev/null)" = Battery ] && [ "$(cat "$b/scope" 2>/dev/null)" != Device ] && echo "$b"; done; return 0; }
+conservation() { ls /sys/bus/platform/drivers/ideapad_acpi/*/conservation_mode 2>/dev/null || true; }
+w() { echo "$2" >"$1" 2>/dev/null; }
+
+apply() {   # [reset]: with no limit set, put the normal charging back (lumen-battery off); otherwise leave it alone
+  local L b how=""; L="$(limit)"
+  if [ -n "$L" ] && ! { [[ "$L" =~ ^[0-9]+$ ]] && [ "$L" -ge 50 ] && [ "$L" -le 100 ]; }; then die "CHARGE_LIMIT in $CONF must be 50–100 (or empty)."; fi
+  [ "$L" = 100 ] && L=""
+  # no limit chosen: at start-up, don't touch what the firmware or another tool set (Rapid Charge…)
+  [ -z "$L" ] && [ "${1:-}" != reset ] && { echo unchanged; return 0; }
+  for b in $(batteries); do
+    if [ -w "$b/charge_control_end_threshold" ]; then
+      if [ -n "$L" ]; then
+        # the start threshold has to stay below the end one: lower it first if needed
+        w "$b/charge_control_end_threshold" "$L" || { [ -w "$b/charge_control_start_threshold" ] && w "$b/charge_control_start_threshold" $((L - 5)); w "$b/charge_control_end_threshold" "$L"; } || true
+        [ -w "$b/charge_control_start_threshold" ] && { w "$b/charge_control_start_threshold" $((L - 5)) || true; }
+      else
+        w "$b/charge_control_end_threshold" 100 || true
+        [ -w "$b/charge_control_start_threshold" ] && { w "$b/charge_control_start_threshold" 0 || w "$b/charge_control_start_threshold" 95 || true; }
+      fi
+      how="threshold"
+    elif [ -w "$b/charge_types" ] && grep -qw Long_Life "$b/charge_types"; then
+      w "$b/charge_types" "$([ -n "$L" ] && echo Long_Life || echo Standard)" || true
+      how="long-life"
+    fi
+  done
+  if [ -z "$how" ]; then
+    for c in $(conservation); do w "$c" "$([ -n "$L" ] && echo 1 || echo 0)" || true; how="conservation"; done
+  fi
+  echo "${how:-none}"
+}
+
+CMD="${1:-status}"
+case "$CMD" in
+status)
+  L="$(limit)"
+  bs="$(batteries)"
+  [ -n "$bs" ] || { echo "No battery."; exit 0; }
+  echo "Charge limit: ${L:-off}"
+  for b in $bs; do
+    printf '%s: %s%%' "$(basename "$b")" "$(cat "$b/capacity" 2>/dev/null || echo '?')"
+    if [ -f "$b/charge_control_end_threshold" ]; then printf ', stops charging at %s%%' "$(cat "$b/charge_control_end_threshold")"
+    elif [ -f "$b/charge_types" ] && grep -qw Long_Life "$b/charge_types"; then printf ', charge mode: %s' "$(grep -o '\[[^]]*\]' "$b/charge_types" | tr -d '[]')"
+    fi
+    echo
+  done
+  for c in $(conservation); do echo "Lenovo conservation mode: $([ "$(cat "$c")" = 1 ] && echo on || echo off) (stops at about 80%)"; done
+  ;;
+limit|off)
+  [ "$(id -u)" = 0 ] || die "this needs root: sudo lumen-battery $*"
+  if [ "$CMD" = off ]; then L=""; else L="${2:?how far? e.g. lumen-battery limit 80}"; [[ "$L" =~ ^[0-9]+$ ]] && [ "$L" -ge 50 ] && [ "$L" -le 100 ] || die "the limit must be 50–100."; fi
+  mkdir -p "$(dirname "$CONF")"
+  [ -f "$CONF" ] || printf '# Battery charge limit (lumen-battery): stop charging at this level, 50-100. Empty: charge to 100%%.\nCHARGE_LIMIT=\n' >"$CONF"
+  sed -i "s/^CHARGE_LIMIT=.*/CHARGE_LIMIT=$L/" "$CONF"
+  case "$(apply reset)" in
+    none) echo "Saved, but this laptop doesn't let Linux limit charging (no charge_control_end_threshold, charge_types or conservation_mode)." ;;
+    conservation|long-life) echo "Charge limit ${L:-off}. This laptop only has a fixed limit (about 80%), so that's what it uses." ;;
+    *) echo "Charge limit: ${L:-off}${L:+%}." ;;
+  esac
+  ;;
+apply) [ "$(id -u)" = 0 ] || die "this needs root."; apply >/dev/null ;;
+-h|--help|help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+*) die "unknown command $CMD (see --help)" ;;
+esac

@@ -43,6 +43,9 @@ export default {
         s.efi ? ['EFI partition', `${part(s.efi)?.name}${s.formatEfi ? ' (formatted)' : ' (kept, shared)'}`] : null,
         s.home ? ['Home', `${part(s.home)?.name}${s.formatHome ? ' (formatted)' : ' (files kept)'}`] : null,
         ['Swap', s.swap === 'zram' ? 'zram (compressed, in memory)' : 'None'], ['Boot loader', `GRUB (${state.info?.uefi ? 'UEFI' : 'BIOS'}), finds other systems`]];
+    storageRows.push(
+      s.filesystem === 'btrfs' ? ['Snapshots', 'Before every update and package change'] : null,
+      ['Hibernation', s.hibernate ? 'On (swap file the size of the memory)' : 'Off']);
     return [
       hero('#ff2d55', sym.check, 'Ready to Install', 'Check everything below. Nothing has been changed yet — that starts when you press Install.'),
       ...section('Language & Region', 'welcome', [['Language', localeName(state.locale)], ['Time zone', state.timezone.replace(/_/g, ' ')]], goto),
@@ -51,7 +54,8 @@ export default {
       ...section('Drivers', 'drivers', (state.drivers.hw?.gpus || []).map((g) => [g.name, driverFor(g)])
         .concat(!state.drivers.hw?.gpus.some((g) => g.kind === 'nvidia') && state.drivers.forceNvidia ? [['NVIDIA driver', 'Installed anyway']] : [])
         .concat(state.drivers.hw?.gpus.length ? [] : [['Graphics', 'Basic display driver']])
-        .concat(state.drivers.hw?.hybrid && state.drivers.nvidia === 'nvidia' ? [['NVIDIA PRIME (prime-run)', state.drivers.prime ? 'Installed' : 'Not installed']] : []), goto),
+        .concat(state.drivers.hw?.hybrid && state.drivers.nvidia === 'nvidia' ? [['NVIDIA PRIME (prime-run)', state.drivers.prime ? 'Installed' : 'Not installed']] : [])
+        .concat([['Gaming', state.gaming ? 'Steam, GameMode, MangoHud, 32-bit drivers (downloaded)' : 'Not set up']]), goto),
       ...section('Account', 'account', [['Name', u.fullName], ['Account name', u.username], ['Computer name', state.hostname], ['Log in automatically', u.autologin ? 'Yes' : 'No'], ['Root account', state.root === 'same' ? 'On (same password)' : 'Off (use sudo)']], goto),
       ...section('Software', 'welcome', [['System', 'Arch Linux (rolling), linux kernel'], ['Desktop', 'LiquidDesktop' + (state.info?.build?.LIQUIDDESKTOP_VERSION ? ` ${state.info.build.LIQUIDDESKTOP_VERSION.replace(/-\d+$/, '')}` : '')], ['Boot screen', 'Lumen (Plymouth)'], ['Login screen', 'LiquidDesktop login screen (greetd)'], ['Apps', 'Flatpak with Flathub, App Store']], goto),
     ];
