@@ -1,0 +1,249 @@
+"$schema" = 'https://starship.rs/config-schema.json'
+
+# ── Two-line Nerd Font prompt ───────────────────────────────────
+# Line 1:  ╭─   ~/Projects/app  main 2 1  v20 ·········  1  4s  14:02
+# Line 2:  ╰─
+#
+# Requires a Nerd Font v3 (e.g. JetBrainsMono Nerd Font) set as your terminal font.
+
+add_newline = true
+palette = "nightfall"
+
+format = """
+[╭─](overlay)\
+${custom.lumen}\
+$username\
+$hostname\
+$directory\
+$git_branch\
+$git_commit\
+$git_state\
+$git_status\
+$c\
+$golang\
+$java\
+$lua\
+$nodejs\
+$php\
+$python\
+$ruby\
+$rust\
+$swift\
+$docker_context\
+$fill\
+$status\
+$cmd_duration\
+$jobs\
+$time\
+$line_break\
+[╰─](overlay)$character"""
+
+# ── Palette (Tokyo Night–inspired) ──────────────────────────────
+[palettes.nightfall]
+overlay = "#565f89"
+text    = "#c0caf5"
+subtle  = "#737aa2"
+blue    = "#7aa2f7"
+cyan    = "#7dcfff"
+green   = "#9ece6a"
+yellow  = "#e0af68"
+orange  = "#ff9e64"
+red     = "#f7768e"
+purple  = "#bb9af7"
+
+# ── Prompt character ────────────────────────────────────────────
+[character]
+success_symbol            = "[](bold green)"
+error_symbol              = "[](bold red)"
+vimcmd_symbol             = "[](bold green)"
+vimcmd_replace_one_symbol = "[](bold purple)"
+vimcmd_replace_symbol     = "[](bold purple)"
+vimcmd_visual_symbol      = "[](bold yellow)"
+
+# ── Line 1, left ────────────────────────────────────────────────
+[os]
+disabled = false
+style = "blue"
+format = "[ $symbol]($style)"
+
+[os.symbols]
+Macos     = " "
+Linux     = " "
+Ubuntu    = " "
+Arch      = " "
+Fedora    = " "
+Debian    = " "
+Mint      = " "
+Alpine    = " "
+NixOS     = " "
+Manjaro   = " "
+Pop       = " "
+Raspbian  = " "
+CentOS    = " "
+openSUSE  = " "
+Windows   = " "
+
+# Lumen isn't in Starship's built-in OS list (it shows as Arch), so detect it
+# directly from /etc/os-release. To go back to the normal OS icon, change
+# ${custom.lumen} at the top of the format back to $os.
+[custom.lumen]
+when   = "grep -qs '^ID=lumen$' /etc/os-release"
+shell  = ["sh"]
+os     = "linux"
+symbol = " "
+style  = "bold #3a7bff"           # Lumen's ANSI_COLOR (58;123;255)
+format = "[ $symbol]($style)"
+
+[username]
+show_always = false            # only shown over SSH or as root
+style_user  = "bold cyan"
+style_root  = "bold red"
+format      = "[ $user]($style) "
+
+[hostname]
+ssh_only = true
+style    = "bold purple"
+format   = "[ $hostname]($style) "
+
+[directory]
+style             = "bold blue"
+home_symbol       = " ~"
+read_only         = " 󰌾"
+read_only_style   = "red"
+truncation_length = 3
+truncation_symbol = "…/"
+truncate_to_repo  = true
+format            = "[ $path]($style)[$read_only]($read_only_style) "
+
+[[directory.substitutions]]
+from = "Documents"
+to   = "󰈙 "
+
+[[directory.substitutions]]
+from = "Downloads"
+to   = " "
+
+[[directory.substitutions]]
+from = "Music"
+to   = " "
+
+[[directory.substitutions]]
+from = "Pictures"
+to   = " "
+
+[[directory.substitutions]]
+from = "Projects"
+to   = " "
+
+[git_branch]
+symbol = " "
+style  = "bold purple"
+format = "[$symbol$branch(:$remote_branch)]($style) "
+
+[git_commit]
+tag_disabled = false
+tag_symbol   = "  "
+style        = "purple"
+format       = '[\($hash$tag\)]($style) '
+
+[git_state]
+style  = "bold yellow"
+format = '[ $state( $progress_current/$progress_total)]($style) '
+
+[git_status]
+style      = "orange"
+format     = '([$all_status$ahead_behind]($style) )'
+conflicted = " "
+ahead      = "${count} "
+behind     = "${count} "
+diverged   = "${ahead_count}${behind_count} "
+untracked  = "${count} "
+stashed    = " "
+modified   = "${count} "
+staged     = "${count} "
+renamed    = "${count} "
+deleted    = "${count} "
+
+# ── Languages (only shown inside matching projects) ─────────────
+[c]
+symbol = " "
+style  = "blue"
+format = "[$symbol$version]($style) "
+
+[golang]
+symbol = " "
+style  = "cyan"
+format = "[$symbol$version]($style) "
+
+[java]
+symbol = " "
+style  = "red"
+format = "[$symbol$version]($style) "
+
+[lua]
+symbol = " "
+style  = "blue"
+format = "[$symbol$version]($style) "
+
+[nodejs]
+symbol = " "
+style  = "green"
+format = "[$symbol$version]($style) "
+
+[php]
+symbol = " "
+style  = "purple"
+format = "[$symbol$version]($style) "
+
+[python]
+symbol = " "
+style  = "yellow"
+format = '[$symbol$version( \($virtualenv\))]($style) '
+
+[ruby]
+symbol = " "
+style  = "red"
+format = "[$symbol$version]($style) "
+
+[rust]
+symbol = " "
+style  = "orange"
+format = "[$symbol$version]($style) "
+
+[swift]
+symbol = " "
+style  = "orange"
+format = "[$symbol$version]($style) "
+
+[docker_context]
+symbol = " "
+style  = "blue"
+format = "[$symbol$context]($style) "
+
+# ── Spacer between left and right ───────────────────────────────
+[fill]
+symbol = "·"
+style  = "overlay"
+
+# ── Line 1, right ───────────────────────────────────────────────
+[status]
+disabled = false
+symbol   = " "
+style    = "bold red"
+format   = " [$symbol$status]($style)"
+
+[cmd_duration]
+min_time = 2000
+style    = "yellow"
+format   = " [ $duration]($style)"
+
+[jobs]
+symbol = " "
+style  = "bold purple"
+format = " [$symbol$number]($style)"
+
+[time]
+disabled    = false
+time_format = "%H:%M"
+style       = "subtle"
+format      = " [ $time]($style)"

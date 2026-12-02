@@ -355,7 +355,7 @@ EOF
 step account
 progress 78 "Creating your account…"
 GECOS="${FULLNAME//[:,]/ }"
-inchroot "useradd -m -G wheel,video -s /bin/bash -c $(printf '%q' "$GECOS") $USERNAME"
+inchroot "useradd -m -G wheel,video -s /usr/bin/fish -c $(printf '%q' "$GECOS") $USERNAME"
 printf '%s:%s\n' "$USERNAME" "$PASSWORD" | run_secret arch-chroot "$T" chpasswd
 if [ "$ROOTMODE" = same ]; then
   printf 'root:%s\n' "$PASSWORD" | run_secret arch-chroot "$T" chpasswd

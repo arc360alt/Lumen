@@ -228,3 +228,6 @@ upower
 thermald
 iio-sensor-proxy
 bolt
+fish
+starship
+ttf-0xproto-nerd

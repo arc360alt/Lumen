@@ -2,7 +2,7 @@
 # Lumen live system: create the "lumen" user (password "lumen") with an "Install Lumen" icon on the desktop.
 set -e
 if ! getent passwd lumen >/dev/null; then
-  useradd -m -G wheel,video,audio -s /bin/bash -c "Lumen Live" lumen
+  useradd -m -G wheel,video,audio -s /usr/bin/fish -c "Lumen Live" lumen
   echo 'lumen:lumen' | chpasswd
 fi
 # the login screen's data folder and pictures (as LiquidDesktop's Settings › Login Screen sets them up)
