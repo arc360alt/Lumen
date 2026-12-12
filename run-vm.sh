@@ -10,7 +10,7 @@
 #   ./run-vm.sh --no-gl         no 3D acceleration (if the window stays black or QEMU complains about OpenGL)
 #
 # Options: --ram 8G   --cpus 4   --disk-size 40G
-# Needs: sudo pacman -S --needed qemu-desktop edk2-ovmf
+# Needs: sudo pacman -S --needed qemu-desktop edk2-ovmf   (Void: sudo xbps-install -S qemu edk2-ovmf)
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 VM="$HERE/vm"
@@ -41,8 +41,8 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-command -v qemu-system-x86_64 >/dev/null || die "QEMU isn't installed: sudo pacman -S --needed qemu-desktop edk2-ovmf"
-((UEFI)) && { [ -f "$OVMF_CODE" ] || die "UEFI firmware not found: sudo pacman -S --needed edk2-ovmf (or use --bios)"; }
+command -v qemu-system-x86_64 >/dev/null || die "QEMU isn't installed: sudo pacman -S --needed qemu-desktop edk2-ovmf (Void: sudo xbps-install -S qemu edk2-ovmf)"
+((UEFI)) && { [ -f "$OVMF_CODE" ] || die "UEFI firmware not found: sudo pacman -S --needed edk2-ovmf (Void: sudo xbps-install -S edk2-ovmf), or use --bios"; }
 
 # ------------------------------------------------------------------ the ISO
 if ! ((INSTALLED)); then

@@ -4,6 +4,10 @@
 #   ./build.sh                    build out/lumen-<date>-x86_64.iso
 #   ./build.sh --clean            remove build/ first (fresh LiquidDesktop clone, packages rebuilt)
 #   ./build.sh --packages-only    stop before mkarchiso (no sudo needed): packages, repository and profile only
+#   ./build.sh --fast             quicker build for testing: light squashfs compression (zstd 3 instead of 15),
+#                                 so the ISO is a little bigger
+#
+# Not on Arch Linux? ./build-docker.sh runs this script in an Arch Linux container (same options), at native speed.
 #
 # Needs an Arch Linux machine with: archiso, base-devel, git, nodejs, npm (and sudo for mkarchiso).
 # Run it as your normal user; it asks for sudo only for the final mkarchiso step.
@@ -35,8 +39,8 @@ die()  { printf '\033[1;31m==>\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -ne 0 ] || die "Run this as your normal user (makepkg refuses root); it uses sudo for mkarchiso."
 for c in mkarchiso makepkg repo-add git npm node curl sudo fakeroot bsdtar; do command -v "$c" >/dev/null || die "Missing $c — install: sudo pacman -S --needed archiso base-devel git nodejs npm curl"; done
-CLEAN=0 PKGONLY=0
-for a in "$@"; do case "$a" in --clean) CLEAN=1 ;; --packages-only) PKGONLY=1 ;; *) die "Unknown option $a" ;; esac; done
+CLEAN=0 PKGONLY=0 FAST=0
+for a in "$@"; do case "$a" in --clean) CLEAN=1 ;; --packages-only) PKGONLY=1 ;; --fast) FAST=1 ;; *) die "Unknown option $a" ;; esac; done
 ((CLEAN)) && { say "Removing build/…"; sudo rm -rf "$B"; }
 mkdir -p "$B/src" "$B/repo" "$OUT"
 
@@ -100,6 +104,12 @@ mv "$B/manifest" "$B/profile/airootfs/usr/share/lumen/manifest"
 cp "$HERE/iso/packages.x86_64" "$B/profile/airootfs/usr/share/lumen/packages.base"
 ( cd "$HERE/update/migrations" && ls -1 -- *.sh 2>/dev/null || true ) >"$B/profile/airootfs/usr/share/lumen/migrations.done"
 sed -i "s#@LUMEN_REPO@#$B/repo#" "$B/profile/pacman.conf"
+if ((FAST)); then
+  # zstd at level 15 is the slowest step of mkarchiso; level 3 is several times faster for a slightly bigger ISO
+  sed -i "s/^airootfs_image_tool_options=.*/airootfs_image_tool_options=('-comp' 'zstd' '-Xcompression-level' '3' '-b' '1M')/" \
+    "$B/profile/profiledef.sh"
+  say "Fast build: light squashfs compression (for testing; leave out --fast for releases)."
+fi
 {
   echo
   echo "# ---------------------------------------------------------------- added by build.sh"

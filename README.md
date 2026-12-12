@@ -18,11 +18,28 @@ sudo pacman -S --needed archiso base-devel git nodejs npm curl
 | `./build.sh --packages-only` | Stops before `mkarchiso`, so it needs no sudo. Builds the packages, the local repo and the profile in `build/`. |
 | `./build.sh --clean` | Deletes `build/` first. |
 | `LIQUID_BRANCH=dev ./build.sh` | Builds from another LiquidDesktop branch (or set `LIQUID_REPO`). |
+| `./build.sh --fast` | For testing: light squashfs compression (zstd 3 instead of 15). Much quicker to build; the ISO is a little bigger. |
+
+### On another Linux distribution (Void, Debian, Fedora…)
+
+`./build-docker.sh` runs `build.sh` in an Arch Linux container, with the same options (`--fast`, `--clean`,
+`--packages-only`). A container shares your kernel, so the build runs at full native speed, with no VM. On Void:
+
+```sh
+sudo xbps-install -S docker && sudo ln -s /etc/sv/docker /var/service/
+sudo usermod -aG docker "$USER"   # then log in again
+./build-docker.sh --fast          # → out/lumen-YYYY.MM.DD-x86_64.iso
+```
+
+The first run builds the build environment (`lumen-builder` image). Docker volumes keep the pacman package cache
+and the npm downloads between builds, so later builds only download what changed. The build environment is
+rebuilt by itself once it's a week old (or with `--rebuild-image`). `./build-docker.sh --shell` opens a shell in it.
+To free the space: `docker volume rm lumen-pacman-cache lumen-user-cache && docker rmi lumen-builder`.
 
 ## Try it in a VM
 
 ```sh
-sudo pacman -S --needed qemu-desktop edk2-ovmf
+sudo pacman -S --needed qemu-desktop edk2-ovmf   # Void: sudo xbps-install -S qemu edk2-ovmf
 ./run-vm.sh                 # newest ISO in out/, UEFI, with a 40 GB virtual disk to install onto
 ./run-vm.sh --installed     # afterwards: start the Lumen you installed on the virtual disk
 ```
