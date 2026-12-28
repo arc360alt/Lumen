@@ -41,7 +41,8 @@ html, body { background: transparent; }
 .inst-foot .hint.err { color: #ff453a; }
 .inst-foot .hint:empty { display: none; }
 .inst-foot .btn { height: 32px; padding: 0 18px; }
-.inst-foot .btn:not(.primary) { background: rgba(var(--glass-rgb), 0.55); backdrop-filter: blur(14px) saturate(1.8); }
+/* the glass look is for Back only: Continue / Install keep their accent (or red, when a disk is erased) colour */
+.inst-foot .btn:not(.primary):not(.danger) { background: rgba(var(--glass-rgb), 0.55); backdrop-filter: blur(14px) saturate(1.8); }
 
 /* ---------------------------------------------------------------- shared bits */
 .inst-hero { padding-top: 6px; }
