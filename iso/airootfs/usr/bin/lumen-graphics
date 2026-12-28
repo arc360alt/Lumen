@@ -28,6 +28,20 @@ screen_driver() {
 
 # wait (up to 20 s) until every graphics card has its driver, and NVIDIA's DRM part is up:
 # NVIDIA's driver loads after the start-up image, and starting the compositor before it's ready fails
+# true when the screen comes from a virtual machine's graphics card (QEMU's virtio-gpu, QXL, Bochs; VMware's SVGA):
+# their hardware cursor is drawn upside down / mirrored, so the session and the login screen draw it in software
+# (QEMU's virtio-vga is a PCI device: its card's driver shows as virtio-pci, so the PCI vendor is checked too:
+# 1af4 virtio, 1b36 QEMU/Red Hat (QXL), 1234 QEMU's standard VGA (Bochs), 15ad VMware)
+vm_gpu() {
+  for c in /sys/class/drm/card[0-9]*; do
+    [ -e "$c/device" ] || continue
+    case "$(cat "$c/device/vendor" 2>/dev/null)" in 0x1af4|0x1b36|0x1234|0x15ad) return 0 ;; esac
+    [ -e "$c/device/driver" ] || continue
+    case "$(basename "$(readlink -f "$c/device/driver")")" in virtio-pci|virtio_gpu|virtio-gpu|qxl|bochs|bochs-drm|vmwgfx|cirrus|cirrus-qemu) return 0 ;; esac
+  done
+  return 1
+}
+
 wait_gpu() {
   i=0
   while [ $i -lt 40 ]; do
@@ -60,8 +74,12 @@ apply() {
          -e '/^LIBGL_ALWAYS_SOFTWARE=1$/d' -e '/^GALLIUM_DRIVER=llvmpipe$/d' "$tmp"
   # (the X11 session's picom settings, LIQUID_PICOM_ARGS, went with the block above: LiquidDesktop's own Wayland
   # compositor sets itself up for NVIDIA's driver, and turns its blur off in software)
-  if want_software; then
-    printf '%s\n' "$BEGIN" 'LIBGL_ALWAYS_SOFTWARE=1' 'GALLIUM_DRIVER=llvmpipe' 'LIQUID_SOFTWARE_RENDERING=1' "$END" >>"$tmp"
+  lines=""
+  want_software && lines="LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LIQUID_SOFTWARE_RENDERING=1"
+  vm_gpu && lines="$lines WLR_NO_HARDWARE_CURSORS=1"
+  if [ -n "$lines" ]; then
+    # shellcheck disable=SC2086
+    printf '%s\n' "$BEGIN" $lines "$END" >>"$tmp"
   fi
   cat "$tmp" >"$ENV"; chmod 644 "$ENV"; rm -f "$tmp"
 }
@@ -70,6 +88,7 @@ status() {
   if grep -qx 'LIBGL_ALWAYS_SOFTWARE=1' "$ENV" 2>/dev/null; then r=software; else r=hardware; fi
   echo "Setting:   $(mode)"
   echo "Screen:    $(screen_driver) driver"
+  grep -qx 'WLR_NO_HARDWARE_CURSORS=1' "$ENV" 2>/dev/null && echo "Cursor:    drawn in software (virtual machine graphics)"
   echo "Rendering: $r (from the last start-up or change; applies to new logins)"
 }
 
