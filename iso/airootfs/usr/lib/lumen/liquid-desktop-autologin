@@ -1,0 +1,10 @@
+#!/bin/sh
+# The session greetd logs you straight into at start-up (installed systems with automatic login: /etc/greetd/config.toml,
+# [initial_session]). LiquidDesktop is a Wayland session: its own compositor (liquid-compositor) draws on the screen.
+# A LiquidDesktop from before its Wayland rewrite (an update that hasn't installed the new package yet) was an X11
+# session, started with startx, so that still works until the package is updated.
+if [ -x /usr/lib/liquid-desktop/liquid-compositor ] || [ -e /usr/share/wayland-sessions/liquid-desktop.desktop ]; then
+  exec /usr/bin/liquid-desktop-session
+fi
+export XDG_SESSION_TYPE=x11 XDG_SESSION_DESKTOP=liquid-desktop XDG_CURRENT_DESKTOP=LiquidDesktop
+exec startx /usr/bin/liquid-desktop-session -- vt1 -keeptty

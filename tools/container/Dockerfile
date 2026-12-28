@@ -5,7 +5,7 @@ FROM archlinux:base-devel
 # archiso + what build.sh needs, plus LiquidDesktop's build dependencies (build.sh installs any it adds later)
 RUN pacman -Syu --noconfirm --needed \
       archiso git nodejs npm curl sudo \
-      meson wayland-protocols wlroots0.20 wayland libxkbcommon libxcb pkgconf \
+      meson ninja glslang wayland-protocols wlroots0.20 wayland libxkbcommon libinput pixman libdrm mesa libxcb xcb-util-wm pkgconf \
  && pacman -Scc --noconfirm
 
 # a normal user with the host user's UID/GID, so build/ and out/ stay owned by you; makepkg refuses to run as root

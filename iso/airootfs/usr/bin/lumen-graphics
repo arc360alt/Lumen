@@ -27,7 +27,7 @@ screen_driver() {
 }
 
 # wait (up to 20 s) until every graphics card has its driver, and NVIDIA's DRM part is up:
-# NVIDIA's driver loads after the start-up image, and starting X before it's ready fails
+# NVIDIA's driver loads after the start-up image, and starting the compositor before it's ready fails
 wait_gpu() {
   i=0
   while [ $i -lt 40 ]; do
@@ -58,21 +58,16 @@ apply() {
   # older Lumen installs wrote these lines without the markers
   sed -i -e '/^# Written by the Lumen installer: nouveau drives the screen/d' -e '/^# Remove these lines after installing the NVIDIA driver/d' \
          -e '/^LIBGL_ALWAYS_SOFTWARE=1$/d' -e '/^GALLIUM_DRIVER=llvmpipe$/d' "$tmp"
-  if ! want_software && [ "$(screen_driver)" = nvidia ]; then
-    # NVIDIA's driver drives the screen: picom's OpenGL backend needs a sync fence there, or window contents never
-    # show (black windows / background while the dock and menu bar draw)
-    printf '%s\n' "$BEGIN" 'LIQUID_PICOM_ARGS="--xrender-sync-fence"' "$END" >>"$tmp"
-  elif want_software; then
-    # (picom's xrender backend: its OpenGL one shows black / flashes without a GPU)
-    printf '%s\n' "$BEGIN" 'LIBGL_ALWAYS_SOFTWARE=1' 'GALLIUM_DRIVER=llvmpipe' 'LIQUID_SOFTWARE_RENDERING=1' \
-      'LIQUID_PICOM_ARGS="--backend xrender"' "$END" >>"$tmp"
+  # (the X11 session's picom settings, LIQUID_PICOM_ARGS, went with the block above: LiquidDesktop's own Wayland
+  # compositor sets itself up for NVIDIA's driver, and turns its blur off in software)
+  if want_software; then
+    printf '%s\n' "$BEGIN" 'LIBGL_ALWAYS_SOFTWARE=1' 'GALLIUM_DRIVER=llvmpipe' 'LIQUID_SOFTWARE_RENDERING=1' "$END" >>"$tmp"
   fi
   cat "$tmp" >"$ENV"; chmod 644 "$ENV"; rm -f "$tmp"
 }
 
 status() {
   if grep -qx 'LIBGL_ALWAYS_SOFTWARE=1' "$ENV" 2>/dev/null; then r=software; else r=hardware; fi
-  grep -q 'xrender-sync-fence' "$ENV" 2>/dev/null && r="$r (NVIDIA: picom sync fence on)"
   echo "Setting:   $(mode)"
   echo "Screen:    $(screen_driver) driver"
   echo "Rendering: $r (from the last start-up or change; applies to new logins)"

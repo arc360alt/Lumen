@@ -5,7 +5,7 @@
    ========================================================================== */
 html, body { background: transparent; }
 
-/* the window fills this (frameless, transparent) Electron window; picom rounds and shadows it in a session */
+/* the window fills this (frameless, transparent) Electron window; the compositor rounds and shadows it in a session */
 .win.inst { position: absolute; inset: 0; --win-alpha: 0.94; }
 :root[data-blur='true'] .win.inst { --win-alpha: 0.72; }
 .win.inst .win-titlebar .drag { -webkit-app-region: drag; }

@@ -25,14 +25,15 @@
 # Environment: LIQUID_REPO   LiquidDesktop git URL (default: https://github.com/arc360alt/LiquidDesktop.git)
 #              LIQUID_BRANCH branch (default: main)
 #              LIQUID_OPTDEPENDS_SKIP  optional dependencies of LiquidDesktop to leave out
-#                            (default: "sddm qt6-svg xorg-server-xephyr": Lumen uses LiquidDesktop's greetd login screen)
+#                            (default: "sddm qt6-svg xorg-xinit": Lumen uses LiquidDesktop's greetd login screen, and
+#                            its session is Wayland, so nothing starts X11 sessions with startx)
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 B="$HERE/build"
 OUT="$HERE/out"
 LIQUID_REPO="${LIQUID_REPO:-https://github.com/arc360alt/LiquidDesktop.git}"
 LIQUID_BRANCH="${LIQUID_BRANCH:-main}"
-LIQUID_OPTDEPENDS_SKIP="${LIQUID_OPTDEPENDS_SKIP:-sddm qt6-svg xorg-server-xephyr}"
+LIQUID_OPTDEPENDS_SKIP="${LIQUID_OPTDEPENDS_SKIP:-sddm qt6-svg xorg-xinit}"
 
 say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31m==>\033[0m %s\n' "$*" >&2; exit 1; }
@@ -60,17 +61,18 @@ git -C "$LD" clean -q -ffdx
 LD_COMMIT="$(git -C "$LD" rev-parse --short HEAD)"
 say "LiquidDesktop $LD_COMMIT: $(git -C "$LD" log -1 --format='%s (%cr)')"
 say "Building the liquid-desktop-git package…"
-# what compiling it needs: its makedepends, plus the libraries liquid-wl-bridge (C) links against, which the
-# PKGBUILD lists only in depends (makepkg -d below skips those)
+# what compiling it needs: its makedepends, plus the libraries its compositor (liquid-compositor: wlroots, and
+# SceneFX built in, which draws with EGL / OpenGL ES from mesa) links against, which the PKGBUILD lists only in
+# depends (makepkg -d below skips those)
 mapfile -t BUILD_DEPS < <(cd "$LD/packaging/arch" && makepkg --printsrcinfo | awk '$1 == "makedepends" { print $3 }')
-BUILD_DEPS+=(wlroots0.20 wayland libxkbcommon libxcb pkgconf)
+BUILD_DEPS+=(wlroots0.20 wayland libxkbcommon libinput pixman libdrm mesa libxcb xcb-util-wm pkgconf)
 mapfile -t MISSING < <(pacman -T "${BUILD_DEPS[@]}" || true)
 if [ "${#MISSING[@]}" -gt 0 ]; then
   say "Installing what building LiquidDesktop needs: ${MISSING[*]}"
   sudo pacman -S --needed --noconfirm --asdeps "${MISSING[@]}"
 fi
 rm -f "$B/repo"/liquid-desktop-git-*.pkg.tar.*
-# makepkg -d: the runtime dependencies (electron43, picom…) come from the Arch repositories when the ISO is built
+# makepkg -d: the runtime dependencies (electron43, xorg-xwayland…) come from the Arch repositories when the ISO is built
 ( cd "$LD/packaging/arch" && LIQUID_REPO="$LIQUID_REPO#branch=$LIQUID_BRANCH" PKGDEST="$B/repo" makepkg -f -d --cleanbuild --noconfirm )
 LD_PKG="$(ls "$B/repo"/liquid-desktop-git-*.pkg.tar.* | head -1)"
 LD_VERSION="$(bsdtar -xOf "$LD_PKG" .PKGINFO | sed -n 's/^pkgver = //p')"

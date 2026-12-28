@@ -3,6 +3,16 @@
 Lumen works with LiquidDesktop as it is today (commit `916d4f8`), and nothing here is a blocker.
 Each item explains what Lumen does for now and the change that would make it better.
 
+**Since the Wayland rewrite (commit `233ee47`):** LiquidDesktop runs its own compositor (`liquid-compositor`:
+wlroots + SceneFX) instead of X11 and picom. Lumen has moved to it (`update/migrations/0005-wayland-session.sh`).
+- Done in LiquidDesktop: **1** (autostart: Lumen's live ISO now opens the installer from `~/.config/autostart`),
+  **7** (Settings › Developer › Rendering), and the picom parts of **6** and **8** (the session script sets up NVIDIA
+  and software rendering for the compositor itself; Lumen no longer passes `LIQUID_PICOM_ARGS`).
+- Still open, in Wayland terms: **2** (blur for other apps: a compositor opt-in instead of a picom rule) and **15**
+  (rotation through the compositor instead of xrandr).
+- Done in commit `08019d9`: the PKGBUILD builds again (`-Dwrap_mode` was passed twice), and item **16** below. The
+  installer's keyboard test uses `liquid-desktop-keymap`.
+
 ## 1. Run XDG autostart entries at login (important)
 
 LiquidDesktop doesn't start anything from `/etc/xdg/autostart/*.desktop` or `~/.config/autostart/*.desktop`.
@@ -185,3 +195,17 @@ over D-Bus `net.hadess.SensorProxy`).
   dock?" → `boltctl enroll --policy auto <uuid>`).
 - On 2-in-1s, rotate the screen with the accelerometer (xrandr in the X11 session, behind a Displays setting).
   Optionally, adjust brightness from the light sensor.
+
+## 16. Keyboard layout in the Wayland session (done in `08019d9`)
+
+`compositor/input.c` builds its keymap from `XKB_DEFAULT_LAYOUT` / `_VARIANT` / `_OPTIONS`, and its comment says the
+session script sets them from your choice, but `session/liquid-desktop-session` doesn't. Lumen's installer now writes
+`XKB_DEFAULT_LAYOUT` (and `_VARIANT`) to `/etc/environment`, so installed systems get the layout picked during install.
+The installer's "type here to test your keyboard" can't switch the live session's layout any more: `setxkbmap` only
+changes Xwayland's, and the installer is a Wayland window.
+
+**Ask:**
+- set `XKB_DEFAULT_*` in the session script from Settings › Keyboard (falling back to `localectl`'s X11 layout,
+  `/etc/X11/xorg.conf.d/00-keyboard.conf`, when the user hasn't chosen one)
+- a compositor command to change the keymap while running (e.g. `keymap LAYOUT VARIANT OPTIONS` on the IPC socket,
+  and a small CLI such as `liquid-desktop-keymap`), so Settings and Lumen's installer can switch it without logging out

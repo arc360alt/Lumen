@@ -132,8 +132,16 @@ function keyboards() {
 
 async function setKeyboard(layout, variant) {
   // so "type here to test your keyboard" uses the layout picked (only the live session; installs set it for real)
-  if (!process.env.DISPLAY || !has('setxkbmap') || !/^[\w-]+$/.test(layout) || (variant && !/^[\w-]+$/.test(variant))) return { ok: false };
+  if (!/^[\w-]+$/.test(layout) || (variant && !/^[\w-]+$/.test(variant))) return { ok: false };
   if (!exists('/run/archiso')) return { ok: false, skipped: 'not the live system' };
+  // LiquidDesktop's Wayland session: its compositor switches every keyboard (and X11 apps) at once. It also saves
+  // the choice in the live user's profile, which is fine: the live user's home isn't copied to the installed system.
+  if (has('liquid-desktop-keymap')) {
+    const r = await run('liquid-desktop-keymap', [layout, variant || '-']);
+    return { ok: r.ok };
+  }
+  // an X11 session (older LiquidDesktop): setxkbmap
+  if (!process.env.DISPLAY || !has('setxkbmap')) return { ok: false };
   const r = await run('setxkbmap', ['-layout', layout, ...(variant ? ['-variant', variant] : [])]);
   return { ok: r.ok };
 }

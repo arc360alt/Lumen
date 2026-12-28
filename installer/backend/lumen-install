@@ -343,6 +343,14 @@ Section "InputClass"
         Option "XkbVariant" "$KB_VARIANT"
 EndSection
 EOF
+# …and for Wayland: LiquidDesktop's compositor and the login screen (cage) read the layout from XKB_DEFAULT_*, which
+# pam_env sets for every login from /etc/environment
+if ((DRY)); then echo "+ add XKB_DEFAULT_LAYOUT=$KB_LAYOUT XKB_DEFAULT_VARIANT=$KB_VARIANT to /etc/environment"; else
+  touch "$T/etc/environment"
+  sed -i '/^XKB_DEFAULT_\(LAYOUT\|VARIANT\)=/d' "$T/etc/environment"
+  printf 'XKB_DEFAULT_LAYOUT=%s\n' "$KB_LAYOUT" >>"$T/etc/environment"
+  if [ -n "$KB_VARIANT" ]; then printf 'XKB_DEFAULT_VARIANT=%s\n' "$KB_VARIANT" >>"$T/etc/environment"; fi
+fi
 
 progress 76 "Naming the computer…"
 echo "$HOSTNAME_" | put /etc/hostname
@@ -388,13 +396,14 @@ progress 81 "Setting up the LiquidDesktop login screen…"
   echo
   echo '[default_session]'
   # software cursor: cage's hardware cursor is drawn upside down on some GPUs (virtio-gpu in VMs, among others)
-  echo 'command = "env WLR_NO_HARDWARE_CURSORS=1 cage -s -d -- /usr/bin/liquid-desktop-greeter"'
+  echo 'command = "env WLR_NO_HARDWARE_CURSORS=1 /usr/bin/liquid-desktop-greeter --cage"'
   echo 'user = "greeter"'
   if [ "$AUTOLOGIN" = true ]; then
-    # log straight in at startup (only the first time; logging out shows the login screen)
+    # log straight in at startup (only the first time; logging out shows the login screen): LiquidDesktop's
+    # Wayland session, through /usr/lib/lumen/liquid-desktop-autologin
     echo
     echo '[initial_session]'
-    echo 'command = "env XDG_SESSION_TYPE=x11 XDG_SESSION_DESKTOP=liquid-desktop XDG_CURRENT_DESKTOP=LiquidDesktop LIQUID_SKIP_LOGIN=1 startx /usr/bin/liquid-desktop-session -- vt1 -keeptty"'
+    echo 'command = "env LIQUID_SKIP_LOGIN=1 /usr/lib/lumen/liquid-desktop-autologin"'
     echo "user = \"$USERNAME\""
   fi
 } | put /etc/greetd/config.toml

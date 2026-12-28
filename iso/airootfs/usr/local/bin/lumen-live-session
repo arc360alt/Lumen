@@ -1,10 +1,11 @@
 #!/bin/sh
-# Lumen live session: LiquidDesktop, plus the installer opened once the desktop is up.
-# (LiquidDesktop doesn't run XDG autostart entries yet; once it does, this can become an autostart file.)
+# Lumen live session: LiquidDesktop, with the graphics set up for the computer it's on. The installer opens once the
+# desktop is up, from the live user's ~/.config/autostart (lumen-live-setup puts it there).
 
 # Graphics: when the open-source NVIDIA driver (nouveau) drives the screen, OpenGL on it is unreliable (on RTX 40 cards
 # the compositor and Electron draw only black). Draw in software instead: slower, but it always works. Also used for
-# the "safe graphics" boot entry (lumen.safegfx=1), and when there is no GPU driver at all.
+# the "safe graphics" boot entry (lumen.safegfx=1), and when there is no GPU driver at all. LiquidDesktop's session
+# then draws with Mesa's llvmpipe and turns its compositor's blur off (too slow on the CPU).
 soft=0
 grep -qw 'lumen.safegfx=1' /proc/cmdline && soft=1
 for c in /sys/class/drm/card[0-9]*; do
@@ -14,16 +15,7 @@ for c in /sys/class/drm/card[0-9]*; do
   case "$drv" in nouveau|simpledrm|simple-framebuffer|efifb|"") soft=1 ;; esac
 done
 if [ "$soft" = 1 ]; then
-  # LIQUID_SOFTWARE_RENDERING: for LiquidDesktop itself (see LIQUIDDESKTOP-REQUESTS.md, item 6)
   export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LIQUID_SOFTWARE_RENDERING=1 LUMEN_SOFTWARE_RENDERING=1
-  export LIQUID_PICOM_ARGS="--backend xrender $LIQUID_PICOM_ARGS"
   echo "lumen-live-session: software rendering (screen driver: ${drv:-none})" >&2
 fi
-
-( for i in $(seq 1 60); do
-    xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && break
-    sleep 1
-  done
-  sleep 3
-  exec lumen-installer ) >/dev/null 2>&1 &
 exec /usr/bin/liquid-desktop-session

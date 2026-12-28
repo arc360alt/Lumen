@@ -1,5 +1,6 @@
 #!/bin/sh
-# Lumen live system: create the "lumen" user (password "lumen") with an "Install Lumen" icon on the desktop.
+# Lumen live system: create the "lumen" user (password "lumen") with an "Install Lumen" icon on the desktop, and the
+# installer opening at login.
 set -e
 if ! getent passwd lumen >/dev/null; then
   useradd -m -G wheel,video,audio -s /usr/bin/fish -c "Lumen Live" lumen
@@ -14,4 +15,8 @@ cp /usr/share/icons/hicolor/256x256/apps/lumen-installer.png /var/lib/AccountsSe
 D=/home/lumen/Desktop
 mkdir -p "$D"
 install -m 755 /usr/share/applications/lumen-installer.desktop "$D/lumen-installer.desktop"
+# the installer opens by itself once LiquidDesktop is up (its Login Items: ~/.config/autostart), live system only
+A=/home/lumen/.config/autostart
+mkdir -p "$A"
+sed '$a X-GNOME-Autostart-Delay=3' /usr/share/applications/lumen-installer.desktop >"$A/lumen-installer.desktop"
 chown -R lumen:lumen /home/lumen

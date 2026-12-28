@@ -136,20 +136,19 @@ liquid-desktop-git
 lumen-installer
 greetd
 cage
-xorg-server
-xorg-xinit
-xorg-xrdb
-xorg-xinput
-xorg-xrandr
-xorg-xsetroot
-xorg-xprop
-xorg-setxkbmap
+# a Wayland session: LiquidDesktop's own compositor (liquid-compositor: wlroots + SceneFX blur, built into the
+# package). X11 apps run through Xwayland; xorg-setxkbmap is the installer's keyboard preview for them.
+wlroots0.20
+seatd
 xorg-xwayland
+xorg-setxkbmap
 xsettingsd
-picom
 electron43
 kvantum
 sassc
+# screen sharing and screenshots for apps (the wlr portal reads the screen through the compositor), screen recording
+xdg-desktop-portal-wlr
+wf-recorder
 # boot screen and terminal greeting
 plymouth
 fastfetch
@@ -168,9 +167,6 @@ vulkan-intel
 vulkan-nouveau
 intel-media-driver
 libva-intel-driver
-xf86-video-amdgpu
-xf86-video-nouveau
-xf86-video-qxl
 pciutils
 # Wi-Fi and Bluetooth firmware (the releng list's linux-firmware pulls these in too; listed so they can't go
 # missing). Intel AX2xx, MediaTek MT7921/MT7922 and Realtek RTW89 cover current laptops, including the

@@ -51,13 +51,16 @@ Other options: `--bios` (legacy BIOS), `--reset` (blank virtual disk), `--iso FI
 ## What's in it
 
 - **Everything on the official Arch ISO.** The profile in [iso/](iso/) starts from archiso's `releng` profile, so all of its packages and tools are included.
-- **LiquidDesktop**, built from its own [PKGBUILD](https://github.com/arc360alt/LiquidDesktop/blob/main/packaging/arch/PKGBUILD) at the newest commit on every build. Its dependencies come with the package, and `build.sh` adds every *optional* dependency listed in that PKGBUILD to the ISO automatically. When LiquidDesktop adds one, the next build includes it. The exceptions are `sddm`, `qt6-svg` and `xorg-server-xephyr`; change these with `LIQUID_OPTDEPENDS_SKIP`. Before `mkarchiso` runs, the build checks that every package resolves. The commit is recorded in `/usr/share/lumen/build-info`, and the installer's Review step shows it.
+- **LiquidDesktop**, built from its own [PKGBUILD](https://github.com/arc360alt/LiquidDesktop/blob/main/packaging/arch/PKGBUILD) at the newest commit on every build. Its dependencies come with the package, and `build.sh` adds every *optional* dependency listed in that PKGBUILD to the ISO automatically. When LiquidDesktop adds one, the next build includes it. The exceptions are `sddm`, `qt6-svg` and `xorg-xinit` (the session is Wayland, so nothing uses `startx`); change these with `LIQUID_OPTDEPENDS_SKIP`. Before `mkarchiso` runs, the build checks that every package resolves. The commit is recorded in `/usr/share/lumen/build-info`, and the installer's Review step shows it.
 - **Lumen boot screen**: a Plymouth theme ([iso/airootfs/usr/share/plymouth/themes/lumen](iso/airootfs/usr/share/plymouth/themes/lumen)). It shows the Lumen drop on black with a thin progress bar, and a glass field when an encrypted disk asks for its passphrase. It runs on the live ISO and on installed systems.
 - **fastfetch** with Lumen's own logo, the drop drawn in its blue → purple colours, shown each time a terminal opens ([/etc/xdg/fastfetch/config.jsonc](iso/airootfs/etc/xdg/fastfetch/config.jsonc)).
 - **fish** as the shell, with the **Starship** prompt in Lumen's look ([/etc/lumen/starship.toml](iso/airootfs/etc/lumen/starship.toml); a `~/.config/starship.toml` of your own replaces it), set up in [/etc/fish/conf.d/lumen.fish](iso/airootfs/etc/fish/conf.d/lumen.fish). Turn off fastfetch with `set -U lumen_fastfetch off`; back to bash with `chsh -s /bin/bash`.
 - **0xProto Nerd Font** for the prompt's icons, the Terminal's default font ([/etc/xdg/liquid-desktop/defaults.json](iso/airootfs/etc/xdg/liquid-desktop/defaults.json): LiquidDesktop's settings defaults for every user; what you choose in Settings wins).
 - **Graphics drivers.** Mesa for AMD, Intel and nouveau: Vulkan (RADV, ANV, NVK) and VA-API video decoding. **NVIDIA's driver** (`nvidia-open`, `nvidia-utils`, `nvidia-settings`, `nvidia-prime`, `opencl-nvidia`, `libva-nvidia-driver`) is installed in the live system, so the live session runs on NVIDIA cards (GTX 16 / RTX 20 and newer) with full GPU acceleration. The installer keeps it on the installed system only if you choose it.
 - **Wi-Fi and Bluetooth firmware** for Intel, MediaTek, Realtek, Atheros and Broadcom cards. This covers current laptops, including the Lenovo Legion Pro 5 16IRX8H.
+- **A Wayland session.** LiquidDesktop draws the screen with its own compositor (`liquid-compositor`: wlroots, with SceneFX
+  for the blur, shadows and rounded corners), with no X server. X11 apps run through Xwayland, and screen sharing goes
+  through `xdg-desktop-portal-wlr`. Automatic login starts it with `/usr/lib/lumen/liquid-desktop-autologin`.
 - **LiquidDesktop's login screen.** greetd runs `liquid-desktop-greeter` inside cage. This is the same setup that LiquidDesktop's *Settings › Lock Screen › Login Screen* writes (`main/sddm.js`, `useWebGreeter`).
 - **Flatpak with Flathub** as a system-wide remote (`/etc/flatpak/remotes.d/flathub.flatpakrepo`), which LiquidDesktop's App Store uses directly.
 - Fonts (Noto, emoji, CJK), GParted and zram swap.
@@ -84,10 +87,10 @@ Other options: `--bios` (legacy BIOS), `--reset` (blank virtual disk), `--iso FI
 When it boots, the `lumen` user is logged straight into LiquidDesktop and **Install Lumen** opens. It's also on the desktop.
 If you log out, LiquidDesktop's login screen appears: user `lumen`, password `lumen`. The live user has passwordless sudo.
 SSH is off.
-On NVIDIA cards the live session uses NVIDIA's driver. Older cards it doesn't support (and computers with no graphics driver at all) fall back to software drawing: llvmpipe, picom's xrender backend, and a solid installer window. The boot menu also has a **safe graphics** entry (`nouveau.modeset=0 lumen.safegfx=1`) that always draws in software.
+On NVIDIA cards the live session uses NVIDIA's driver. Older cards it doesn't support (and computers with no graphics driver at all) fall back to software drawing: llvmpipe, LiquidDesktop's compositor without blur, and a solid installer window. The boot menu also has a **safe graphics** entry (`nouveau.modeset=0 lumen.safegfx=1`) that always draws in software.
 
 **Hardware or software rendering** is decided at every start-up by `lumen-graphics.service`, before the login screen.
-It also waits for the graphics driver, because NVIDIA's driver loads late and X can't start before it. Lumen draws in
+It also waits for the graphics driver, because NVIDIA's driver loads late and the compositor can't start before it. Lumen draws in
 software only while no real GPU driver drives the screen, so installing NVIDIA's driver later switches back by itself.
 To override it: `sudo lumen-graphics hardware` (or `software`, or `auto`); `lumen-graphics` on its own shows the
 current state.
@@ -144,7 +147,7 @@ newest updates along with it.
 passwords never appear on a command line or in a file. It copies the live system's read-only squashfs to the disk (an offline install like Calamares' unpackfs; no internet needed), then:
 
 1. Removes the live-only parts.
-2. Sets locale, time zone, keyboard (console and X11) and hostname.
+2. Sets locale, time zone, keyboard (console, Wayland via `XKB_DEFAULT_*` in `/etc/environment`, and X11) and hostname.
 3. Creates the user (in `wheel`, sudo with a password) and a picture for the login screen.
 4. Writes greetd's config for LiquidDesktop's login screen, plus an auto-login entry if you chose one.
 5. Enables NetworkManager, Bluetooth, greetd and the [background services](iso/airootfs/usr/lib/lumen/enable-services). On the first boot with internet, `lumen-package-lists.service` runs `pacman -Sy` once, so installing software works straight away. Until there's internet, it retries every minute.

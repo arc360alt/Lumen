@@ -5,9 +5,10 @@ vt = 1
 
 [default_session]
 # software cursor: cage's hardware cursor is drawn upside down on some GPUs (virtio-gpu in VMs, among others)
-command = "env WLR_NO_HARDWARE_CURSORS=1 cage -s -d -- /usr/bin/liquid-desktop-greeter"
+command = "env WLR_NO_HARDWARE_CURSORS=1 /usr/bin/liquid-desktop-greeter --cage"
 user = "greeter"
 
 [initial_session]
-command = "env XDG_SESSION_TYPE=x11 XDG_SESSION_DESKTOP=liquid-desktop XDG_CURRENT_DESKTOP=LiquidDesktop LIQUID_SKIP_LOGIN=1 startx /usr/local/bin/lumen-live-session -- vt1 -keeptty"
+# a Wayland session: LiquidDesktop's compositor draws straight on the screen (no X server)
+command = "env LIQUID_SKIP_LOGIN=1 /usr/local/bin/lumen-live-session"
 user = "lumen"

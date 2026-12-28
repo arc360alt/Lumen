@@ -46,10 +46,11 @@ if ((UPLOAD)) && [ "${LUMEN_REPO_FORCE:-0}" != 1 ] \
 fi
 rm -rf "$B/repo"; mkdir -p "$B/repo"
 say "Building liquid-desktop-git…"
-# what compiling it needs: its makedepends, plus the libraries liquid-wl-bridge (C) links against, which the
-# PKGBUILD lists only in depends (makepkg -d below skips those)
+# what compiling it needs: its makedepends, plus the libraries its compositor (liquid-compositor: wlroots, and
+# SceneFX built in, which draws with EGL / OpenGL ES from mesa) links against, which the PKGBUILD lists only in
+# depends (makepkg -d below skips those). Keep in step with build.sh.
 mapfile -t BUILD_DEPS < <(cd "$LD/packaging/arch" && makepkg --printsrcinfo | awk '$1 == "makedepends" { print $3 }')
-BUILD_DEPS+=(wlroots0.20 wayland libxkbcommon libxcb pkgconf)
+BUILD_DEPS+=(wlroots0.20 wayland libxkbcommon libinput pixman libdrm mesa libxcb xcb-util-wm pkgconf)
 mapfile -t MISSING < <(pacman -T "${BUILD_DEPS[@]}" || true)
 if [ "${#MISSING[@]}" -gt 0 ]; then
   say "Installing what building LiquidDesktop needs: ${MISSING[*]}"

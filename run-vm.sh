@@ -80,7 +80,7 @@ if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ARGS+=(-enable-kvm -cpu host); else 
 if ! ((INSTALLED)); then
   ARGS+=(-drive "file=$ISO,media=cdrom,readonly=on,if=none,id=cd0" -device ide-cd,drive=cd0,bootindex=1)
 fi
-# LiquidDesktop's compositor (picom, GLX) and Electron are much smoother with 3D (virgl)
+# LiquidDesktop's compositor (OpenGL ES) and Electron are much smoother with 3D (virgl)
 # (SDL's window, not GTK's: with gl=on, GTK's stays black on NVIDIA's driver. Release the mouse with Ctrl+Alt+G.)
 if ((GL)); then ARGS+=(-device virtio-vga-gl -display sdl,gl=on); else ARGS+=(-device virtio-vga -display gtk,zoom-to-fit=on); fi
 # sound through PipeWire (PulseAudio as a fallback; no sound if neither is there)
