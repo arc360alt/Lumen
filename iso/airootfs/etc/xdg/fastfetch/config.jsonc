@@ -14,7 +14,13 @@
   },
   "modules": [
     "title", "separator",
-    "os", "host", "kernel", "uptime", "packages", "shell",
+    "os", "host",
+    // the kernel as Lumen's: "Lumen 7.3.11-arch1-1-lumen" (uname still says Linux, which programs rely on)
+    { "type": "kernel", "format": "Lumen {release}" },
+    "uptime",
+    // packages under lpkg's name (they're pacman's, which lpkg manages); Flatpak apps as fastfetch counts them
+    { "type": "packages", "format": "{pacman} (lpkg){?flatpak-system}, {flatpak-system} (flatpak-system){?}{?flatpak-user}, {flatpak-user} (flatpak-user){?}" },
+    "shell",
     "display", "de", "wm", "terminal",
     "cpu", "gpu", "memory", "swap", "disk", "localip", "battery",
     "break", "colors"

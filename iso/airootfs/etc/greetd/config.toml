@@ -4,8 +4,9 @@
 vt = 1
 
 [default_session]
-# software cursor: cage's hardware cursor is drawn upside down on some GPUs (virtio-gpu in VMs, among others)
-command = "env WLR_NO_HARDWARE_CURSORS=1 /usr/bin/liquid-desktop-greeter --cage"
+# software cursor: cage's hardware cursor is drawn upside down on some GPUs (virtio-gpu in VMs, among others);
+# LiquidDesktop's default cursors (macOS-Tahoe), as in the desktop
+command = "env WLR_NO_HARDWARE_CURSORS=1 XCURSOR_THEME=macOS-Tahoe XCURSOR_SIZE=48 /usr/bin/liquid-desktop-greeter --cage"
 user = "greeter"
 
 [initial_session]

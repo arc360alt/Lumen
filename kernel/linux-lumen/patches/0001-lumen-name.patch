@@ -1,0 +1,30 @@
+Lumen: say Lumen where people read the kernel's name
+
+The boot log's first line and /proc/version say "Lumen version ...". uname's sysname (uname -s) stays
+"Linux": build systems (autotools, CMake, Meson) and install scripts check it.
+
+--- a/init/version-timestamp.c	2026-12-28 20:16:35.419946595 -0600
++++ b/init/version-timestamp.c	2026-12-28 20:16:35.432897999 -0600
+@@ -20,7 +20,7 @@
+ 	.user_ns = &init_user_ns,
+ };
+ 
+-/* FIXED STRINGS! Don't touch! */
++/* FIXED STRINGS! Don't touch! (Lumen: the start of the boot log says Lumen; uname's sysname stays Linux) */
+ const char linux_banner[] =
+-	"Linux version " UTS_RELEASE " (" LINUX_COMPILE_BY "@"
++	"Lumen version " UTS_RELEASE " (" LINUX_COMPILE_BY "@"
+ 	LINUX_COMPILE_HOST ") (" LINUX_COMPILER ") " UTS_VERSION "\n";
+--- a/fs/proc/version.c	2026-12-28 20:16:35.420785589 -0600
++++ b/fs/proc/version.c	2026-12-28 20:16:35.432949455 -0600
+@@ -9,8 +9,9 @@
+ 
+ static int version_proc_show(struct seq_file *m, void *v)
+ {
++	/* Lumen: /proc/version says Lumen (uname's sysname, for programs, stays Linux) */
+ 	seq_printf(m, linux_proc_banner,
+-		utsname()->sysname,
++		"Lumen",
+ 		utsname()->release,
+ 		utsname()->version);
+ 	return 0;

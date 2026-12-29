@@ -2,13 +2,21 @@
 # Software Update. --test: check for real, but only simulate installing (no root, nothing changed). --devtools: inspector.
 HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 unset ELECTRON_RUN_AS_NODE
-[ -z "$XCURSOR_THEME" ] && [ -d /usr/lib/liquid-desktop/session/cursors/MacOS-Tahoe-Cursor ] && export XCURSOR_THEME=MacOS-Tahoe-Cursor \
-  XCURSOR_PATH="/usr/lib/liquid-desktop/session/cursors:${XCURSOR_PATH:-/usr/share/icons}"
+# (LiquidDesktop's session sets these for everything it starts; this is for a start from elsewhere: its default
+#  cursors, macOS-Tahoe in /usr/share/icons, or the theme older LiquidDesktop builds downloaded)
+if [ -z "$XCURSOR_THEME" ]; then
+  if [ -d /usr/share/icons/macOS-Tahoe/cursors ]; then export XCURSOR_THEME=macOS-Tahoe XCURSOR_SIZE="${XCURSOR_SIZE:-48}"
+  elif [ -d /usr/lib/liquid-desktop/session/cursors/MacOS-Tahoe-Cursor ]; then export XCURSOR_THEME=MacOS-Tahoe-Cursor \
+    XCURSOR_PATH="/usr/lib/liquid-desktop/session/cursors:${XCURSOR_PATH:-/usr/share/icons}"
+  fi
+fi
 # started from the app menu (no terminal): keep what Electron prints, so a failed start can be looked at
 if [ ! -t 2 ]; then
   LOG="${XDG_CACHE_HOME:-$HOME/.cache}/lumen-update/app.log"
   mkdir -p "$(dirname "$LOG")" && exec >>"$LOG" 2>&1 && echo "--- $(date) lumen-updater $*"
 fi
+# LiquidDesktop blurs behind the window (X-LiquidDesktop-Blur in its .desktop file) and says so: more see-through
+[ "${LIQUID_WINDOW_BLUR:-}" = 1 ] && set -- --blur "$@"
 for E in "$LUMEN_ELECTRON" "$(command -v electron43)" "$(command -v electron)"; do
   [ -n "$E" ] && [ -x "$E" ] && exec "$E" "$HERE" "$@"
 done

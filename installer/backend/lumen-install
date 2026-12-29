@@ -269,7 +269,7 @@ fi
 step system
 progress 69 "Installing the kernel…"
 # the live image keeps the kernel on the ISO, not in /boot: put the one that matches the installed modules back
-if ((DRY)); then echo "+ cp /usr/lib/modules/<kver>/vmlinuz /boot/vmlinuz-linux"; else
+if ((DRY)); then echo "+ cp /usr/lib/modules/<kver>/vmlinuz /boot/vmlinuz-linux-lumen"; else
   found=0
   for m in "$T"/usr/lib/modules/*/; do
     if [ -f "$m/pkgbase" ] && [ -f "$m/vmlinuz" ]; then
@@ -314,13 +314,15 @@ run rm -rf "$T/etc/systemd/system/cloud-init.target.wants" "$T/usr/local/share/l
 # the live user only exists in a copy of the running system ("/" fallback); the squashfs never has it
 inchroot "userdel -r lumen >/dev/null 2>&1 || true"
 : | put /etc/motd
-# the normal kernel preset instead of the live ISO's (before anything below installs packages, whose hooks use it)
-put /etc/mkinitcpio.d/linux.preset <<'EOF'
-# mkinitcpio preset file for the 'linux' package
-ALL_kver="/boot/vmlinuz-linux"
+# the normal kernel preset instead of the live ISO's (before anything below installs packages, whose hooks use it):
+# Lumen's kernel, linux-lumen
+run rm -f "$T/etc/mkinitcpio.d/linux.preset"
+put /etc/mkinitcpio.d/linux-lumen.preset <<'EOF'
+# mkinitcpio preset file for the 'linux-lumen' package (Lumen's kernel)
+ALL_kver="/boot/vmlinuz-linux-lumen"
 PRESETS=('default' 'fallback')
-default_image="/boot/initramfs-linux.img"
-fallback_image="/boot/initramfs-linux-fallback.img"
+default_image="/boot/initramfs-linux-lumen.img"
+fallback_image="/boot/initramfs-linux-lumen-fallback.img"
 fallback_options="-S autodetect"
 EOF
 
@@ -396,7 +398,7 @@ progress 81 "Setting up the LiquidDesktop login screen…"
   echo
   echo '[default_session]'
   # software cursor: cage's hardware cursor is drawn upside down on some GPUs (virtio-gpu in VMs, among others)
-  echo 'command = "env WLR_NO_HARDWARE_CURSORS=1 /usr/bin/liquid-desktop-greeter --cage"'
+  echo 'command = "env WLR_NO_HARDWARE_CURSORS=1 XCURSOR_THEME=macOS-Tahoe XCURSOR_SIZE=48 /usr/bin/liquid-desktop-greeter --cage"'
   echo 'user = "greeter"'
   if [ "$AUTOLOGIN" = true ]; then
     # log straight in at startup (only the first time; logging out shows the login screen): LiquidDesktop's
@@ -432,24 +434,25 @@ inchroot "pacman -Q lumen-installer >/dev/null 2>&1 && pacman -Rns --noconfirm l
 step drivers
 NVIDIA_OK=0
 # the live system comes with NVIDIA's driver (so its own session works on NVIDIA cards): keep it or remove it
-NV_PKGS=(nvidia-open nvidia-utils nvidia-settings nvidia-prime libva-nvidia-driver opencl-nvidia)
+# (the kernel modules: nvidia-open-dkms, built for Lumen's kernel by DKMS, with linux-lumen-headers)
+NV_PKGS=(nvidia-open-dkms nvidia-utils nvidia-settings nvidia-prime libva-nvidia-driver opencl-nvidia)
 # (only the ones that are installed: pacman -R refuses the whole list if one is missing)
 NV_REMOVE="p=\$(pacman -Qq ${NV_PKGS[*]} 2>/dev/null || true); [ -z \"\$p\" ] || pacman -Rns --noconfirm \$p >/dev/null"
 if [ "$NVIDIA" = true ]; then
   progress 86 "Setting up the NVIDIA driver…"
-  if inchroot "pacman -Q nvidia-open nvidia-utils >/dev/null"; then
+  if inchroot "pacman -Q nvidia-open-dkms nvidia-utils >/dev/null"; then
     NVIDIA_OK=1
     # PRIME render offload (prime-run): when chosen, and only useful next to another graphics chip
     if [ "$HYBRID" = true ] && [ "$PRIME" = true ]; then log "NVIDIA PRIME (prime-run) installed."
     else inchroot "pacman -Rns --noconfirm nvidia-prime >/dev/null 2>&1 || true"; fi
   else
     # an ISO without it: download it, if there's internet
-    inchroot "pacman -Sy --noconfirm --needed ${NV_PKGS[*]}" && NVIDIA_OK=1 \
+    inchroot "pacman -Sy --noconfirm --needed linux-lumen-headers ${NV_PKGS[*]}" && NVIDIA_OK=1 \
       || log "Couldn't download the NVIDIA driver (no internet?)."
   fi
   # the driver is built for one exact kernel: make sure it matches the installed one
   if ((NVIDIA_OK)) && ! ((DRY)); then
-    KVER="$(basename "$(dirname "$(grep -lx linux "$T"/usr/lib/modules/*/pkgbase | head -1)")")"
+    KVER="$(basename "$(dirname "$(grep -lx linux-lumen "$T"/usr/lib/modules/*/pkgbase | head -1)")")"
     if [ -z "$(find "$T/usr/lib/modules/$KVER" -name 'nvidia.ko*' -print -quit 2>/dev/null)" ]; then
       log "The NVIDIA driver doesn't match the kernel ($KVER) — removing it again."
       inchroot "$NV_REMOVE"
@@ -473,7 +476,7 @@ EOF
   else
     [ "$HYBRID" = true ] || SOFTWARE_GL=true
     inchroot "$NV_REMOVE"
-    log "Using the open-source driver (nouveau) for the NVIDIA card. The NVIDIA driver can be installed later: sudo pacman -S nvidia-open nvidia-utils"
+    log "Using the open-source driver (nouveau) for the NVIDIA card. The NVIDIA driver can be installed later: sudo pacman -S nvidia-open-dkms nvidia-utils"
   fi
 else
   progress 86 "Removing drivers this computer doesn't need…"
@@ -541,6 +544,8 @@ else
   inchroot "grub-install --target=i386-pc --recheck $BOOT_DISK"
 fi
 # the first snapshot: Lumen exactly as installed (before grub-mkconfig, so the start-up menu lists it)
+# the font cache, rebuilt in full (an ISO-built cache can miss fonts: update/migrations/0009-font-cache.sh)
+inchroot "fc-cache -f -s" || true
 [ "$FS" = btrfs ] && inchroot "snapper --no-dbus -c root create --cleanup-algorithm number --userdata important=yes -d 'Lumen installed'"
 inchroot "grub-mkconfig -o /boot/grub/grub.cfg"
 

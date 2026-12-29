@@ -4,7 +4,13 @@
 #   LUMEN_SIGN_KEY=<fingerprint> tools/publish-repo.sh            build, sign and upload
 #   LUMEN_SIGN_KEY=<fingerprint> tools/publish-repo.sh --no-upload   build and sign only (build/publish/repo)
 #
-# What's in it: liquid-desktop-git, built from LiquidDesktop's newest commit (like build.sh does for the ISO).
+# What's in it: liquid-desktop-git, built from LiquidDesktop's newest commit (like build.sh does for the ISO), lpkg
+# (Lumen's package manager, lpkg/), and
+# Lumen's kernel, linux-lumen and linux-lumen-headers (kernel/linux-lumen). The kernel is built only when it changed
+# since it was last published (linux-lumen.build in the release says what it was built from); otherwise the
+# published packages are taken again. LUMEN_REPO_KERNEL=reuse never builds it (GitHub's runners don't have the
+# ~20 GB a kernel build needs): it keeps what's published, so publish a new kernel from your own computer
+# (./build-docker.sh --shell, then this script; the kernel build is cached in cache/kernel like build.sh's).
 # Every package and the database are signed with LUMEN_SIGN_KEY, whose public key must be in
 # iso/airootfs/usr/share/lumen/keys (tools/signing-key.sh). The first time, set PACKAGE_REPO in
 # iso/airootfs/etc/lumen/update.conf to the address this prints and push it: Software Update then turns the
@@ -12,7 +18,8 @@
 #
 # Needs: base-devel git npm nodejs gnupg github-cli (gh, logged in: gh auth login).
 # Environment: LIQUID_REPO, LIQUID_BRANCH (as build.sh), LUMEN_GH_REPO (default arc360alt/Lumen),
-#              LUMEN_REPO_TAG (default packages)
+#              LUMEN_REPO_TAG (default packages), LUMEN_REPO_KERNEL (build, the default, or reuse),
+#              LUMEN_KERNEL_GIT / LUMEN_KERNEL_REF (as build.sh)
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 B="$HERE/build/publish"
@@ -39,10 +46,20 @@ else
 fi
 git -C "$LD" clean -q -ffdx
 LD_COMMIT="$(git -C "$LD" rev-parse --short=7 HEAD)"
-# already published from this commit? (LUMEN_REPO_FORCE=1 builds anyway)
+KERNEL_MODE="${LUMEN_REPO_KERNEL:-build}"
+KERNEL_KEY="$(bash "$HERE/tools/build-kernel.sh" --key)"
+PUB_KERNEL_KEY=""
+# lpkg's version (its PKGBUILD): a new one is published when it changes
+LPKG_PKGVER="$(sed -n 's/^pkgver=\([^ #]*\).*/\1/p' "$HERE/lpkg/packaging/arch/PKGBUILD")"
+LPKG_PKGREL="$(sed -n 's/^pkgrel=\([^ #]*\).*/\1/p' "$HERE/lpkg/packaging/arch/PKGBUILD")"
+command -v gh >/dev/null && PUB_KERNEL_KEY="$(gh release download "$TAG" -R "$GH_REPO" -p linux-lumen.build -O - 2>/dev/null || true)"
+# already published from this commit and this kernel? (LUMEN_REPO_FORCE=1 builds anyway)
 if ((UPLOAD)) && [ "${LUMEN_REPO_FORCE:-0}" != 1 ] \
-   && gh release view "$TAG" -R "$GH_REPO" --json assets -q '.assets[].name' 2>/dev/null | grep -q "^liquid-desktop-git-.*$LD_COMMIT.*\.pkg\.tar\.zst$"; then
-  say "LiquidDesktop $LD_COMMIT is already published; nothing to do."; exit 0
+   && { [ "$PUB_KERNEL_KEY" = "$KERNEL_KEY" ] || { [ "$KERNEL_MODE" = reuse ] && [ -n "$PUB_KERNEL_KEY" ]; }; } \
+   && ASSETS="$(gh release view "$TAG" -R "$GH_REPO" --json assets -q '.assets[].name' 2>/dev/null)" \
+   && grep -q "^liquid-desktop-git-.*$LD_COMMIT.*\.pkg\.tar\.zst$" <<<"$ASSETS" \
+   && grep -qxF "lpkg-$LPKG_PKGVER-$LPKG_PKGREL-x86_64.pkg.tar.zst" <<<"$ASSETS"; then
+  say "LiquidDesktop $LD_COMMIT, lpkg $LPKG_PKGVER-$LPKG_PKGREL and Lumen's kernel are already published; nothing to do."; exit 0
 fi
 rm -rf "$B/repo"; mkdir -p "$B/repo"
 say "Building liquid-desktop-git…"
@@ -57,6 +74,22 @@ if [ "${#MISSING[@]}" -gt 0 ]; then
   sudo pacman -S --needed --noconfirm --asdeps "${MISSING[@]}"
 fi
 ( cd "$LD/packaging/arch" && LIQUID_REPO="$LIQUID_REPO#branch=$LIQUID_BRANCH" PKGDEST="$B/repo" makepkg -f -d --cleanbuild --noconfirm )
+
+say "Building lpkg $LPKG_PKGVER-$LPKG_PKGREL…"
+command -v cargo >/dev/null || sudo pacman -S --needed --noconfirm --asdeps rust
+( cd "$HERE/lpkg/packaging/arch" && PKGDEST="$B/repo" makepkg -f -d --cleanbuild --noconfirm )
+
+# Lumen's kernel: what's published when it's the same (or when told not to build), otherwise built now
+if [ -n "$PUB_KERNEL_KEY" ] && { [ "$PUB_KERNEL_KEY" = "$KERNEL_KEY" ] || [ "$KERNEL_MODE" = reuse ]; }; then
+  [ "$PUB_KERNEL_KEY" = "$KERNEL_KEY" ] || say "Lumen's kernel changed, but LUMEN_REPO_KERNEL=reuse: keeping the published one. Publish the new one from your computer."
+  say "Taking the published linux-lumen packages ($PUB_KERNEL_KEY)…"
+  gh release download "$TAG" -R "$GH_REPO" -p 'linux-lumen-*.pkg.tar.zst' -D "$B/repo" --clobber
+  echo "$PUB_KERNEL_KEY" >"$B/repo/linux-lumen.build"
+elif [ "$KERNEL_MODE" = reuse ]; then
+  say "No linux-lumen published yet and LUMEN_REPO_KERNEL=reuse: the repository has no kernel this time."
+else
+  bash "$HERE/tools/build-kernel.sh" "$B/repo" >"$B/repo/linux-lumen.build"
+fi
 
 say "Signing…"
 cd "$B/repo"

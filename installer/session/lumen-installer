@@ -3,8 +3,16 @@
 HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 unset ELECTRON_RUN_AS_NODE
 # LiquidDesktop's cursors, like its own apps
-[ -z "$XCURSOR_THEME" ] && [ -d /usr/lib/liquid-desktop/session/cursors/MacOS-Tahoe-Cursor ] && export XCURSOR_THEME=MacOS-Tahoe-Cursor \
-  XCURSOR_PATH="/usr/lib/liquid-desktop/session/cursors:${XCURSOR_PATH:-/usr/share/icons}"
+# (LiquidDesktop's session sets these for everything it starts; this is for a start from elsewhere: its default
+#  cursors, macOS-Tahoe in /usr/share/icons, or the theme older LiquidDesktop builds downloaded)
+if [ -z "$XCURSOR_THEME" ]; then
+  if [ -d /usr/share/icons/macOS-Tahoe/cursors ]; then export XCURSOR_THEME=macOS-Tahoe XCURSOR_SIZE="${XCURSOR_SIZE:-48}"
+  elif [ -d /usr/lib/liquid-desktop/session/cursors/MacOS-Tahoe-Cursor ]; then export XCURSOR_THEME=MacOS-Tahoe-Cursor \
+    XCURSOR_PATH="/usr/lib/liquid-desktop/session/cursors:${XCURSOR_PATH:-/usr/share/icons}"
+  fi
+fi
+# LiquidDesktop blurs behind the window (X-LiquidDesktop-Blur in its .desktop file) and says so: more see-through
+[ "${LIQUID_WINDOW_BLUR:-}" = 1 ] && set -- --blur "$@"
 for E in "$LUMEN_ELECTRON" "$HERE/node_modules/electron/dist/electron" "$(command -v electron43)" "$(command -v electron)"; do
   [ -n "$E" ] && [ -x "$E" ] && exec "$E" "$HERE" "$@"
 done

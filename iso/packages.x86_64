@@ -50,7 +50,9 @@ less
 lftp
 libfido2
 libusb-compat
-linux
+# Lumen's own kernel (kernel/linux-lumen, built by build.sh) instead of Arch's linux; its headers for DKMS
+linux-lumen
+linux-lumen-headers
 linux-atm
 linux-firmware
 linux-firmware-marvell
@@ -134,6 +136,9 @@ zsh
 # when LiquidDesktop adds one.
 liquid-desktop-git
 lumen-installer
+# Lumen's package manager (lpkg/): Arch's repositories, the AUR and Flathub in one command. Brings base-devel, for
+# building AUR packages
+lpkg
 greetd
 cage
 # a Wayland session: LiquidDesktop's own compositor (liquid-compositor: wlroots + SceneFX blur, built into the
@@ -154,7 +159,8 @@ plymouth
 fastfetch
 # graphics: open-source drivers for every card, plus NVIDIA's driver (open kernel modules: GTX 16 / RTX 20 and
 # newer), so the live session runs properly on NVIDIA cards. The installer keeps it only when it's chosen.
-nvidia-open
+# The kernel modules are built for linux-lumen by DKMS (when the ISO is built, and after every update).
+nvidia-open-dkms
 nvidia-utils
 nvidia-settings
 nvidia-prime

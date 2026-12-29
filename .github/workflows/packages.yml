@@ -25,7 +25,7 @@ jobs:
         if: steps.key.outputs.ok == '1'
       - name: Build tools
         if: steps.key.outputs.ok == '1'
-        run: pacman -Syu --noconfirm --needed git npm nodejs meson ninja glslang wayland-protocols wlroots0.20 wayland libxkbcommon libinput pixman libdrm mesa libxcb xcb-util-wm pkgconf github-cli gnupg
+        run: pacman -Syu --noconfirm --needed git npm nodejs meson ninja glslang wayland-protocols wlroots0.20 wayland libxkbcommon libinput pixman libdrm mesa libxcb xcb-util-wm pkgconf github-cli gnupg rust
       - name: Build, sign and publish
         if: steps.key.outputs.ok == '1'
         env:
@@ -38,5 +38,7 @@ jobs:
           git config --system --add safe.directory '*'
           printf '%s\n' "$KEY" | sudo -u builder gpg --batch --import
           FPR="$(sudo -u builder gpg --with-colons --list-secret-keys | awk -F: '$1 == "sec" { s = 1; next } s && $1 == "fpr" { print $10; exit }')"
-          sudo -u builder env GH_TOKEN="$GH_TOKEN" LUMEN_SIGN_KEY="$FPR" LUMEN_GH_REPO="$GITHUB_REPOSITORY" \
+          # LUMEN_REPO_KERNEL=reuse: Lumen's kernel isn't built here (it needs ~20 GB of disk): the published one is
+          # kept. A new kernel is published from a computer: ./build-docker.sh --shell, then tools/publish-repo.sh
+          sudo -u builder env GH_TOKEN="$GH_TOKEN" LUMEN_SIGN_KEY="$FPR" LUMEN_GH_REPO="$GITHUB_REPOSITORY" LUMEN_REPO_KERNEL=reuse \
             bash "$GITHUB_WORKSPACE/tools/publish-repo.sh"

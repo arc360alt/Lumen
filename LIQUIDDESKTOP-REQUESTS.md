@@ -8,8 +8,8 @@ wlroots + SceneFX) instead of X11 and picom. Lumen has moved to it (`update/migr
 - Done in LiquidDesktop: **1** (autostart: Lumen's live ISO now opens the installer from `~/.config/autostart`),
   **7** (Settings › Developer › Rendering), and the picom parts of **6** and **8** (the session script sets up NVIDIA
   and software rendering for the compositor itself; Lumen no longer passes `LIQUID_PICOM_ARGS`).
-- Still open, in Wayland terms: **2** (blur for other apps: a compositor opt-in instead of a picom rule) and **15**
-  (rotation through the compositor instead of xrandr).
+- Done in commit `26ea21d`: **2** (blur for other apps, through their desktop entry; the installer is blurred).
+- Still open, in Wayland terms: **15** (rotation through the compositor instead of xrandr).
 - Done in commit `08019d9`: the PKGBUILD builds again (`-Dwrap_mode` was passed twice), and item **16** below. The
   installer's keyboard test uses `liquid-desktop-keymap`.
 
@@ -28,17 +28,37 @@ also miss what packages expect to autostart: `xdg-user-dirs-update`, polkit agen
 - respect `OnlyShowIn` / `NotShowIn` against `LiquidDesktop`
 - respect `TryExec`
 
-## 2. A way for other apps to get the compositor's blur
+## 2. A way for other apps to get the compositor's blur (done in `26ea21d`)
 
-`session/picom.conf` blurs behind a window only if its class is `liquid-desktop` / `LiquidDesktop`, or its name starts
-with `LiquidBlur`. Install Lumen is a separate Electron app that uses LiquidDesktop's design files, so for now it draws
-a nearly opaque window (`--win-alpha: 0.94`). Its glass is ready, though: launched with `--blur`,
-it switches to LiquidDesktop's normal `0.72` translucency (`lumen-installer --blur`).
+**Done:** LiquidDesktop reads `X-LiquidDesktop-Blur` / `X-LiquidDesktop-CornerRadius` from an app's desktop entry and
+sets `LIQUID_WINDOW_BLUR`. Checked in Lumen's live ISO: Install Lumen opens with `--blur` and the desktop behind it
+is blurred. The original request follows.
 
-**Ask, either of these:**
+The compositor blurs behind a window only when `main/session/wm.js` › `setFx()` sends `winfx … 1`, and it does that
+only for LiquidDesktop's own windows (`w.kind === 'app'`). Install Lumen and Software Update are separate Electron
+apps built from LiquidDesktop's design files: frameless, see-through windows (`transparent: true`) with their own
+22px rounded corners, native Wayland clients with app_id `lumen-installer` / `lumen-updater`. They're classed as
+`kind: 'csd'`, so they get no blur (and no corners or shadow): the installer looks like a flat, nearly opaque sheet.
+Under X11, picom blurred them. Their glass is ready: with `--blur` they use LiquidDesktop's normal `0.72`
+translucency.
 
-- a picom rule for the installer: `match = "class_g = 'Install Lumen' || class_i = 'lumen-installer'"; blur-background = true;`
-- better, a generic opt-in that any LiquidDesktop-style app can set, e.g. an X property: `match = "_LIQUID_BLUR@ = 1"; blur-background = true;`
+**Ask:**
+
+1. **An opt-in in the app's desktop entry.** When a window's app_id (Wayland) or WM_CLASS (Xwayland) matches a
+   `.desktop` file (its file name without `.desktop`, or its `StartupWMClass`; `main/core/system.js` already reads
+   these), and that entry has `X-LiquidDesktop-Blur=true`, `setFx()` gives the window the same blur as
+   LiquidDesktop's own windows. `X-LiquidDesktop-CornerRadius=N` (optional; default `RADIUS`) is the radius of the
+   corners the app draws itself, so the blur (and the shadow) follow them: for such a window send
+   `winfx id 1 N 1`, also when it's `kind: 'csd'` (the app draws no shadow of its own). Full screen: no radius or
+   shadow, as now. Software rendering (`no_blur`): no blur, as now.
+2. **Tell apps blur is on.** Export `LIQUID_WINDOW_BLUR=1` to everything the session starts when the compositor
+   blurs (not in software rendering), so an app picks its translucency to match: see-through only when it'll
+   really be blurred. Leave it unset (or `0`) without blur.
+
+Lumen has done its part: both desktop files have `StartupWMClass`, `X-LiquidDesktop-Blur=true` and
+`X-LiquidDesktop-CornerRadius=22`, and both launchers pass `--blur` when `LIQUID_WINDOW_BLUR=1`. Nothing changes until
+LiquidDesktop supports it. Check: open Install Lumen over a busy wallpaper; the desktop behind it should be blurred,
+with the blur's corners matching the window's.
 
 ## 3. Create the greeter's data folder when the package is installed (minor)
 

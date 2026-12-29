@@ -6,17 +6,21 @@
 #   ./build.sh --packages-only    stop before mkarchiso (no sudo needed): packages, repository and profile only
 #   ./build.sh --fast             quicker build for testing: light squashfs compression (zstd 3 instead of 15),
 #                                 so the ISO is a little bigger
+#   ./build.sh --rebuild-kernel   build Lumen's kernel (kernel/linux-lumen) again, even if it hasn't changed
 #
 # Not on Arch Linux? ./build-docker.sh runs this script in an Arch Linux container (same options), at native speed.
 #
-# Needs an Arch Linux machine with: archiso, base-devel, git, nodejs, npm (and sudo for mkarchiso).
+# Needs an Arch Linux machine with: archiso, base-devel, git, nodejs, npm, rust (and sudo for mkarchiso).
 # Run it as your normal user; it asks for sudo only for the final mkarchiso step.
 #
 # What it does:
 #   1. builds LiquidDesktop's own Arch package (packaging/arch/PKGBUILD) from the NEWEST commit on GitHub, from a
 #      clean checkout every time (never touches a local checkout)
-#   2. builds the installer package (installer/packaging/arch/PKGBUILD)
-#   3. puts both in a local pacman repository, build/repo
+#   2. builds the installer package (installer/packaging/arch/PKGBUILD) and lpkg, Lumen's package manager
+#      (lpkg/packaging/arch/PKGBUILD)
+#   2b. Lumen's kernel, linux-lumen (kernel/linux-lumen, tools/build-kernel.sh): only when it changed, otherwise
+#      the packages from the last build (cache/kernel/)
+#   3. puts them in a local pacman repository, build/repo
 #   4. copies the ISO profile (iso/), points it at that repository, adds every optional dependency from
 #      LiquidDesktop's PKGBUILD to the package list, and adds the Flathub remote
 #   5. checks that every package resolves
@@ -24,6 +28,7 @@
 #
 # Environment: LIQUID_REPO   LiquidDesktop git URL (default: https://github.com/arc360alt/LiquidDesktop.git)
 #              LIQUID_BRANCH branch (default: main)
+#              LUMEN_KERNEL_GIT, LUMEN_KERNEL_REF  build the kernel from your own git tree (see kernel/README.md)
 #              LIQUID_OPTDEPENDS_SKIP  optional dependencies of LiquidDesktop to leave out
 #                            (default: "sddm qt6-svg xorg-xinit": Lumen uses LiquidDesktop's greetd login screen, and
 #                            its session is Wayland, so nothing starts X11 sessions with startx)
@@ -39,9 +44,12 @@ say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31m==>\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -ne 0 ] || die "Run this as your normal user (makepkg refuses root); it uses sudo for mkarchiso."
-for c in mkarchiso makepkg repo-add git npm node curl sudo fakeroot bsdtar; do command -v "$c" >/dev/null || die "Missing $c — install: sudo pacman -S --needed archiso base-devel git nodejs npm curl"; done
-CLEAN=0 PKGONLY=0 FAST=0
-for a in "$@"; do case "$a" in --clean) CLEAN=1 ;; --packages-only) PKGONLY=1 ;; --fast) FAST=1 ;; *) die "Unknown option $a" ;; esac; done
+for c in mkarchiso makepkg repo-add git npm node curl sudo fakeroot bsdtar; do command -v "$c" >/dev/null || die "Missing $c — install: sudo pacman -S --needed archiso base-devel git nodejs npm curl rust"; done
+CLEAN=0 PKGONLY=0 FAST=0 REBUILD_KERNEL=0
+for a in "$@"; do case "$a" in --clean) CLEAN=1 ;; --packages-only) PKGONLY=1 ;; --fast) FAST=1 ;; --rebuild-kernel) REBUILD_KERNEL=1 ;; *) die "Unknown option $a" ;; esac; done
+# one build at a time per checkout: two would share build/ and delete each other's files
+exec 9>"$HERE/.build.lock"
+flock -n 9 || die "Another build is already running in this folder (build.sh or build-docker.sh). Wait for it, or stop it first."
 ((CLEAN)) && { say "Removing build/…"; sudo rm -rf "$B"; }
 mkdir -p "$B/src" "$B/repo" "$OUT"
 
@@ -86,6 +94,16 @@ say "LiquidDesktop $LD_VERSION, with ${#LD_OPTDEPS[@]} optional dependencies: ${
 say "Building the lumen-installer package…"
 rm -f "$B/repo"/lumen-installer-*.pkg.tar.*
 ( cd "$HERE/installer/packaging/arch" && PKGDEST="$B/repo" makepkg -f -d --noconfirm --cleanbuild )
+
+# ------------------------------------------------------------------ 2a. lpkg, Lumen's package manager (Rust)
+say "Building the lpkg package…"
+command -v cargo >/dev/null || die "Missing cargo (Rust), for lpkg — install: sudo pacman -S --needed rust"
+rm -f "$B/repo"/lpkg-*.pkg.tar.*
+( cd "$HERE/lpkg/packaging/arch" && PKGDEST="$B/repo" makepkg -f -d --noconfirm --cleanbuild )
+
+# ------------------------------------------------------------------ 2b. Lumen's kernel
+KERNEL_ARGS=("$B/repo"); ((REBUILD_KERNEL)) && KERNEL_ARGS+=(--rebuild)
+KERNEL_KEY="$(bash "$HERE/tools/build-kernel.sh" "${KERNEL_ARGS[@]}")"
 
 # ------------------------------------------------------------------ 3. local repository
 say "Creating the local package repository…"
@@ -138,7 +156,7 @@ if ! ISO_ALL="$(pacman -Sp --print-format '%n' "${P[@]}" "${ISO_PKGS[@]}" 2>"$B/
   die "Some packages can't be found in the Arch repositories (see above). If one comes from LiquidDesktop's PKGBUILD, leave it out with LIQUID_OPTDEPENDS_SKIP or ask for it to be fixed there."
 fi
 say "$(wc -l <<<"$ISO_ALL") packages on the ISO."
-KERNEL_VER="$(pacman -Sp -dd --print-format '%v' "${P[@]}" linux)"
+KERNEL_VER="$(pacman -Sp -dd --print-format '%v' "${P[@]}" linux-lumen)"
 
 
 # what this ISO was built from (the installer shows it; useful in bug reports)
@@ -150,6 +168,8 @@ LUMEN_UNCOMMITTED_CHANGES=$([ -n "$(git -C "$HERE" status --porcelain 2>/dev/nul
 LIQUIDDESKTOP_VERSION=$LD_VERSION
 LIQUIDDESKTOP_COMMIT=$LD_COMMIT
 KERNEL_VERSION=$KERNEL_VER
+KERNEL=linux-lumen
+KERNEL_BUILD=$KERNEL_KEY
 EOF
 
 # ------------------------------------------------------------------ 6. mkarchiso

@@ -1,0 +1,56 @@
+# Maintainer: arc360alt
+#
+# lpkg: Lumen's package manager (Rust). Built from this checkout by Lumen's build.sh:
+#   cd lpkg/packaging/arch && makepkg -f
+#
+# Also puts /usr/local/bin/pacman in front of pacman (a link to lpkg): typed in a terminal, pacman shows a short
+# notice about lpkg, then runs as always. /usr/bin/pacman itself is untouched.
+
+pkgname=lpkg
+pkgver=0.1.0   # keep in step with version in ../../Cargo.toml (checked below)
+pkgrel=1
+pkgdesc="Lumen's package manager: Arch's repositories, the AUR and Flathub in one command"
+arch=('x86_64')
+url='https://github.com/arc360alt/Lumen'
+license=('MIT')
+depends=(
+  'pacman' 'sudo' 'curl'     # the repositories; the AUR's web interface
+  'git' 'base-devel'         # AUR packages: downloaded with git, built with makepkg
+  'glibc' 'gcc-libs'
+)
+optdepends=('flatpak: apps from Flathub')
+makedepends=('cargo')
+options=('!debug' '!lto')    # Cargo.toml's release profile does LTO itself
+_src="$(cd "$startdir/../.." && pwd)"
+
+prepare() {
+  local v
+  v="$(sed -n 's/^version = "\(.*\)"/\1/p' "$_src/Cargo.toml" | head -1)"
+  [ "$v" = "$pkgver" ] || { echo "Cargo.toml says $v, the PKGBUILD $pkgver: make them the same." >&2; return 1; }
+  rm -rf "$srcdir/lpkg"; mkdir -p "$srcdir/lpkg"
+  cp -a "$_src"/{Cargo.toml,Cargo.lock,src,completions,README.md} "$srcdir/lpkg/"
+  cd "$srcdir/lpkg"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$srcdir/lpkg"
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$srcdir/lpkg"
+  CARGO_TARGET_DIR=target cargo test --frozen --release
+}
+
+package() {
+  cd "$srcdir/lpkg"
+  install -Dm755 target/release/lpkg "$pkgdir/usr/bin/lpkg"
+  # pacman, with lpkg's notice in front: /usr/local/bin comes before /usr/bin on PATH, sudo's too
+  install -dm755 "$pkgdir/usr/local/bin"
+  ln -s /usr/bin/lpkg "$pkgdir/usr/local/bin/pacman"
+  install -Dm644 completions/lpkg.fish "$pkgdir/usr/share/fish/vendor_completions.d/lpkg.fish"
+  install -Dm644 completions/lpkg.bash "$pkgdir/usr/share/bash-completion/completions/lpkg"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/lpkg/README.md"
+}

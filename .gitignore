@@ -6,3 +6,11 @@ installer/packaging/arch/pkg/
 installer/packaging/arch/*.pkg.tar.*
 vm/
 starshipcfg.txt
+cache/
+kernel/linux-lumen/src/
+kernel/linux-lumen/pkg/
+lpkg/target/
+lpkg/packaging/arch/src/
+lpkg/packaging/arch/pkg/
+lpkg/packaging/arch/*.pkg.tar.*
+.build.lock

@@ -8,3 +8,7 @@ Terminal=false
 Type=Application
 Categories=System;
 Keywords=install;installer;setup;disk;
+StartupWMClass=lumen-installer
+# LiquidDesktop: blur behind the window (it's see-through, with 22px rounded corners of its own)
+X-LiquidDesktop-Blur=true
+X-LiquidDesktop-CornerRadius=22

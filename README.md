@@ -8,7 +8,7 @@ and LiquidDesktop's own login screen already set up. It also has its own install
 On an Arch Linux machine:
 
 ```sh
-sudo pacman -S --needed archiso base-devel git nodejs npm curl
+sudo pacman -S --needed archiso base-devel git nodejs npm curl rust
 ./build.sh                      # → out/lumen-YYYY.MM.DD-x86_64.iso
 ```
 
@@ -19,11 +19,13 @@ sudo pacman -S --needed archiso base-devel git nodejs npm curl
 | `./build.sh --clean` | Deletes `build/` first. |
 | `LIQUID_BRANCH=dev ./build.sh` | Builds from another LiquidDesktop branch (or set `LIQUID_REPO`). |
 | `./build.sh --fast` | For testing: light squashfs compression (zstd 3 instead of 15). Much quicker to build; the ISO is a little bigger. |
+| `./build.sh --rebuild-kernel` | Builds Lumen's kernel again even if nothing in [kernel/](kernel/) changed. |
+| `LUMEN_KERNEL_GIT=URL LUMEN_KERNEL_REF=branch ./build.sh` | Builds the kernel from your own Linux tree (see [The kernel](#the-kernel--kernel)). |
 
 ### On another Linux distribution (Void, Debian, Fedora…)
 
 `./build-docker.sh` runs `build.sh` in an Arch Linux container, with the same options (`--fast`, `--clean`,
-`--packages-only`). A container shares your kernel, so the build runs at full native speed, with no VM. On Void:
+`--packages-only`, `--rebuild-kernel`). A container shares your kernel, so the build runs at full native speed, with no VM. On Void:
 
 ```sh
 sudo xbps-install -S docker && sudo ln -s /etc/sv/docker /var/service/
@@ -34,7 +36,49 @@ sudo usermod -aG docker "$USER"   # then log in again
 The first run builds the build environment (`lumen-builder` image). Docker volumes keep the pacman package cache
 and the npm downloads between builds, so later builds only download what changed. The build environment is
 rebuilt by itself once it's a week old (or with `--rebuild-image`). `./build-docker.sh --shell` opens a shell in it.
-To free the space: `docker volume rm lumen-pacman-cache lumen-user-cache && docker rmi lumen-builder`.
+To free the space: `docker volume rm lumen-pacman-cache lumen-user-cache && docker rmi lumen-builder`, and `rm -rf cache/`.
+
+## The kernel — [kernel/](kernel/)
+
+Lumen has its own kernel, **linux-lumen**: Linux, built the way Arch Linux builds its `linux` package (the same
+sources, Arch's patch and configuration), under Lumen's name, with Lumen's settings and patches on top. `uname -r`
+shows e.g. `7.3.11-arch1-2-lumen`; the boot log, `/proc/version` and `uname -v` say Lumen (`uname -s` stays `Linux`,
+which programs check). The files are in [kernel/linux-lumen/](kernel/linux-lumen/):
+
+| | |
+|---|---|
+| `lumen.config` | Lumen's kernel settings, merged over Arch's `config.x86_64` (Lumen's win). |
+| `patches/*.patch` | Lumen's own patches, applied after Arch's, in name order. |
+| `PKGBUILD` | The package (`linux-lumen` and `linux-lumen-headers`). Bump `pkgrel` when you change Lumen's settings or patches. |
+
+- **Building it.** `build.sh` builds it only when something in `kernel/linux-lumen/` changed (or with `--rebuild-kernel`).
+  The packages are kept in `cache/kernel/`, so other builds take seconds. The first build takes 30 to 60 minutes and
+  about 20 GB of disk while it runs; later ones reuse ccache's results (`~/.cache/ccache`, in the Docker volume).
+- **A newer kernel.** `tools/sync-kernel.sh` takes Arch's newest `linux` version (checksums, configuration, signing keys).
+  Lumen's settings and patches stay. Look at `git diff kernel/`, then build.
+- **Your own fork.** `LUMEN_KERNEL_GIT=https://github.com/you/linux.git LUMEN_KERNEL_REF=lumen ./build.sh` builds from a
+  git tree with everything in it (Arch's patch isn't applied; `lumen.config` and `patches/` still are).
+- **NVIDIA's driver** is `nvidia-open-dkms`: DKMS builds it for linux-lumen from `linux-lumen-headers`.
+- **Installed systems** get linux-lumen from the [lumen] repository (`tools/publish-repo.sh` builds and publishes it;
+  CI only reuses a published kernel, so publish a new kernel from your own computer). Systems installed before move to
+  it with Software Update ([0006-lumen-kernel.sh](update/migrations/0006-lumen-kernel.sh)); Arch's kernel stays as a
+  second start-up entry.
+
+## lpkg, the package manager — [lpkg/](lpkg/)
+
+**lpkg** (Rust) installs from Arch's repositories, the AUR and Flathub with one command:
+
+```sh
+lpkg install firefox         # the repositories when they have it, otherwise the AUR, otherwise Flathub
+lpkg install flatpak/firefox # or choose: repo/NAME, aur/NAME, flatpak/NAME
+lpkg update                  # pacman -Syu, newer AUR packages, flatpak update
+lpkg search video editor     # all three   ·   also: remove, info, list, clean, help
+```
+
+AUR packages are built on the computer (makepkg); lpkg lists what it will build and asks first, with a look at the
+PKGBUILDs on offer. **pacman still works as always**: typed in a terminal it shows a short notice suggesting the
+matching lpkg command, then runs normally (nothing to press; scripts and apps that run pacman never see it). Details:
+[lpkg/README.md](lpkg/README.md). `build.sh` builds it (it needs `rust`) on every build.
 
 ## Try it in a VM
 
@@ -54,9 +98,10 @@ Other options: `--bios` (legacy BIOS), `--reset` (blank virtual disk), `--iso FI
 - **LiquidDesktop**, built from its own [PKGBUILD](https://github.com/arc360alt/LiquidDesktop/blob/main/packaging/arch/PKGBUILD) at the newest commit on every build. Its dependencies come with the package, and `build.sh` adds every *optional* dependency listed in that PKGBUILD to the ISO automatically. When LiquidDesktop adds one, the next build includes it. The exceptions are `sddm`, `qt6-svg` and `xorg-xinit` (the session is Wayland, so nothing uses `startx`); change these with `LIQUID_OPTDEPENDS_SKIP`. Before `mkarchiso` runs, the build checks that every package resolves. The commit is recorded in `/usr/share/lumen/build-info`, and the installer's Review step shows it.
 - **Lumen boot screen**: a Plymouth theme ([iso/airootfs/usr/share/plymouth/themes/lumen](iso/airootfs/usr/share/plymouth/themes/lumen)). It shows the Lumen drop on black with a thin progress bar, and a glass field when an encrypted disk asks for its passphrase. It runs on the live ISO and on installed systems.
 - **fastfetch** with Lumen's own logo, the drop drawn in its blue → purple colours, shown each time a terminal opens ([/etc/xdg/fastfetch/config.jsonc](iso/airootfs/etc/xdg/fastfetch/config.jsonc)).
+- **lpkg**, Lumen's package manager: Arch's repositories, the AUR and Flathub in one command ([above](#lpkg-the-package-manager--lpkg)).
 - **fish** as the shell, with the **Starship** prompt in Lumen's look ([/etc/lumen/starship.toml](iso/airootfs/etc/lumen/starship.toml); a `~/.config/starship.toml` of your own replaces it), set up in [/etc/fish/conf.d/lumen.fish](iso/airootfs/etc/fish/conf.d/lumen.fish). Turn off fastfetch with `set -U lumen_fastfetch off`; back to bash with `chsh -s /bin/bash`.
 - **0xProto Nerd Font** for the prompt's icons, the Terminal's default font ([/etc/xdg/liquid-desktop/defaults.json](iso/airootfs/etc/xdg/liquid-desktop/defaults.json): LiquidDesktop's settings defaults for every user; what you choose in Settings wins).
-- **Graphics drivers.** Mesa for AMD, Intel and nouveau: Vulkan (RADV, ANV, NVK) and VA-API video decoding. **NVIDIA's driver** (`nvidia-open`, `nvidia-utils`, `nvidia-settings`, `nvidia-prime`, `opencl-nvidia`, `libva-nvidia-driver`) is installed in the live system, so the live session runs on NVIDIA cards (GTX 16 / RTX 20 and newer) with full GPU acceleration. The installer keeps it on the installed system only if you choose it.
+- **Graphics drivers.** Mesa for AMD, Intel and nouveau: Vulkan (RADV, ANV, NVK) and VA-API video decoding. **NVIDIA's driver** (`nvidia-open-dkms`, `nvidia-utils`, `nvidia-settings`, `nvidia-prime`, `opencl-nvidia`, `libva-nvidia-driver`) is installed in the live system, so the live session runs on NVIDIA cards (GTX 16 / RTX 20 and newer) with full GPU acceleration. The installer keeps it on the installed system only if you choose it.
 - **Wi-Fi and Bluetooth firmware** for Intel, MediaTek, Realtek, Atheros and Broadcom cards. This covers current laptops, including the Lenovo Legion Pro 5 16IRX8H.
 - **A Wayland session.** LiquidDesktop draws the screen with its own compositor (`liquid-compositor`: wlroots, with SceneFX
   for the blur, shadows and rounded corners), with no X server. X11 apps run through Xwayland, and screen sharing goes
@@ -83,6 +128,9 @@ Other options: `--bios` (legacy BIOS), `--reset` (blank virtual disk), `--iso FI
   shader cache.
 
 ### The live system
+
+What you install in the live session (pacman, lpkg, Flatpak apps) is kept in RAM, up to half of it (`cow_spacesize=50%`
+on the boot entries; memory is only used as files are written). Flatpak needs 500 MB free there to start.
 
 When it boots, the `lumen` user is logged straight into LiquidDesktop and **Install Lumen** opens. It's also on the desktop.
 If you log out, LiquidDesktop's login screen appears: user `lumen`, password `lumen`. The live user has passwordless sudo.
@@ -250,11 +298,15 @@ sudo lumen-update apply --upgrade  # update from a terminal
 
 ```
 build.sh                      builds everything
+build-docker.sh               runs build.sh in an Arch Linux container (any distribution)
 run-vm.sh                     runs the newest ISO in QEMU
 tools/make-branding.sh        regenerates the boot screen images and the fastfetch logo from the Lumen logo
 tools/signing-key.sh          sets up the key that signs updates and packages
 tools/release.sh              makes a signed release tag (CHANNEL=release)
 tools/publish-repo.sh         builds, signs and publishes the [lumen] package repository
+tools/build-kernel.sh         builds Lumen's kernel (when it changed); tools/sync-kernel.sh updates it to Arch's newest
+kernel/linux-lumen/           Lumen's kernel: PKGBUILD, Arch's config, lumen.config, patches/
+lpkg/                         lpkg, Lumen's package manager (Rust): src/, packaging/arch/PKGBUILD, completions/
 iso/                          archiso profile (releng + Lumen): packages.x86_64, pacman.conf, airootfs/
 installer/                    Install Lumen (main/ renderer/ backend/ session/ packaging/ tools/)
 updater/                      Software Update (the app, and the lumen-update engine in backend/)

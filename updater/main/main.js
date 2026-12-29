@@ -65,7 +65,7 @@ function create() {
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
   });
   win.setMenu(null);
-  win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'), { query: { test: TEST ? '1' : '0', theme: ldTheme() || '', opaque: SOFTWARE ? '1' : '0' } });
+  win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'), { query: { test: TEST ? '1' : '0', theme: ldTheme() || '', opaque: SOFTWARE ? '1' : '0', blur: argv.includes('--blur') && !SOFTWARE ? '1' : '0' } });
   // switching Appearance in LiquidDesktop while this is open: follow it
   let last = ldTheme();
   const follow = setInterval(() => { const t = ldTheme(); if (t !== last) { last = t; win?.webContents.send('upd:theme', t); } }, 3000);

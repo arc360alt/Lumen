@@ -1,0 +1,278 @@
+# Lumen's kernel: Linux, as Arch Linux builds it (the same sources, patches and configuration), named linux-lumen,
+# with Lumen's configuration on top (lumen.config) and Lumen's own patches (patches/*.patch).
+# Based on Arch Linux's linux package by Jan Alexander Steffens (heftig) <heftig@archlinux.org>.
+#
+#   Build:            build.sh does it (tools/build-kernel.sh), only when something here changed
+#   Newer kernel:     tools/sync-kernel.sh   (takes Arch's newest version, checksums and configuration)
+#   From your fork:   LUMEN_KERNEL_GIT=https://github.com/you/linux.git LUMEN_KERNEL_REF=branch-or-tag ./build.sh
+#                     (a git tree with everything in it: Arch's patch isn't applied; lumen.config and patches/ are)
+
+pkgbase=linux-lumen
+# >>> synced from Arch Linux's linux package by tools/sync-kernel.sh: don't edit by hand
+pkgver=7.3.11.arch1
+_archrel=2
+_archsrc_b2=('6fa6e6d31484c33c51e5c3f3952231c9255efacf1e7bbc13dce380eb58f149b1be93a106b5aef7a98c1e7c9393f0b70631028a0118cf4c57d9636d0f22d26e7a'
+             'SKIP'
+             '35da2aadc36735e5895efeaecd5c34ae43c22e27a102613217f4ca323c0c00f2d5eb8b45ea27456596a43bfa9ef6611eefb4c54c8c5eb5004b81d6359df517ee'
+             'SKIP')
+_archsrc_sha256=('8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e'
+                 'SKIP'
+                 '14785d889ab2fca72ad3ecb28ea4b6ffb8bce42f9b7bc58a4d6b27c245c98887'
+                 'SKIP')
+# <<< synced from Arch Linux
+# Lumen's own release of this version: back to 1 when pkgver changes, +1 for a change of Lumen's (config, patches)
+pkgrel=2
+pkgdesc='Lumen'
+url='https://github.com/arc360alt/Lumen'
+_archurl='https://github.com/archlinux/linux'
+arch=(x86_64)
+license=(GPL-2.0-only)
+makedepends=(
+  bc binutils cpio gettext glibc libelf libgcc openssl pahole perl python rust rust-bindgen rust-src tar xxhash xz
+  zlib zstd
+)
+options=(!debug !strip)
+
+# Lumen's additions: its configuration (a source), and every patch in patches/ (applied from there in prepare():
+# makepkg only finds sources next to the PKGBUILD; tools/build-kernel.sh rebuilds when any of them changes)
+_lumen_sources=(lumen.config)
+_lumen_skip=(SKIP)
+
+if [[ -n ${LUMEN_KERNEL_GIT:-} ]]; then
+  # your own kernel tree
+  _srcname=linux
+  source=("linux::git+${LUMEN_KERNEL_GIT}${LUMEN_KERNEL_REF:+#branch=$LUMEN_KERNEL_REF}" "${_lumen_sources[@]}")
+  b2sums=(SKIP "${_lumen_skip[@]}")
+  makedepends+=(git)
+  pkgver() { cd linux && make -s kernelversion | tr - _; }
+else
+  _srcname=linux-${pkgver%.*}
+  _srctag=v${pkgver%.*}-${pkgver##*.}
+  source=(
+    https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/${_srcname}.tar.{xz,sign}
+    $_archurl/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
+    "${_lumen_sources[@]}"
+  )
+  b2sums=("${_archsrc_b2[@]}" "${_lumen_skip[@]}")
+  sha256sums=("${_archsrc_sha256[@]}" "${_lumen_skip[@]}")
+fi
+source_x86_64=(config.x86_64)
+b2sums_x86_64=(SKIP)
+validpgpkeys=(
+  ABAF11C65A2970B130ABE3C479BE3E4300411886  # Linus Torvalds
+  647F28654894E3BD457199BE38DBBDC86092693E  # Greg Kroah-Hartman
+  83BC8889351B5DEBBB68416EB8AC08600F108CDF  # Jan Alexander Steffens (heftig)
+)
+
+export KBUILD_BUILD_HOST=lumen
+export KBUILD_BUILD_USER=$pkgbase
+# uname -v: "#1 Lumen SMP PREEMPT_DYNAMIC <date>" (with patches/0001-lumen-name.patch: the boot log and /proc/version
+# say "Lumen version …"; uname -s stays Linux, which programs check)
+export KBUILD_BUILD_VERSION="1 Lumen"
+export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
+
+prepare() {
+  cd $_srcname
+
+  echo "Setting version..."
+  echo "-$pkgrel" > localversion.10-pkgrel
+  echo "${pkgbase#linux}" > localversion.20-pkgname
+
+  local src
+  for src in "${source[@]}"; do
+    src="${src%%::*}"
+    src="${src##*/}"
+    src="${src%.zst}"
+    [[ $src = *.patch ]] || continue
+    # Arch's patch (vX.Y.Z-archN)
+    echo "Applying patch $src..."
+    patch -Np1 < "../$src"
+  done
+  # then Lumen's, in name order
+  local p
+  for p in "$startdir"/patches/*.patch; do
+    [[ -e $p ]] || continue
+    echo "Applying Lumen's patch ${p##*/}..."
+    patch -Np1 < "$p"
+  done
+
+  echo "Setting config..."
+  cp ../config.$CARCH .config
+  # Lumen's settings win over Arch's
+  scripts/kconfig/merge_config.sh -m .config ../lumen.config
+  make olddefconfig
+  diff -u ../config.$CARCH .config || :
+
+  make -s kernelrelease > version
+  echo "Prepared $pkgbase version $(<version)"
+}
+
+build() {
+  cd $_srcname
+  make all
+  make -C tools/bpf/bpftool vmlinux.h feature-clang-bpf-co-re=1
+}
+
+_package() {
+  pkgdesc="The $pkgdesc kernel (Linux) and modules"
+  depends=(
+    coreutils
+    initramfs
+    kmod
+  )
+  optdepends=(
+    "$pkgbase-headers: headers and scripts for building modules (DKMS: NVIDIA's driver)"
+    'linux-firmware: firmware images needed for some devices'
+    'scx-scheds: to use sched-ext schedulers'
+    'wireless-regdb: to set the correct wireless channels of your country'
+  )
+  provides=(
+    KSMBD-MODULE
+    NTSYNC-MODULE
+    VIRTUALBOX-GUEST-MODULES
+    WIREGUARD-MODULE
+  )
+
+  cd $_srcname
+  local modulesdir="$pkgdir/usr/lib/modules/$(<version)"
+
+  echo "Installing boot image..."
+  # systemd expects to find the kernel here to allow hibernation
+  # https://github.com/systemd/systemd/commit/edda44605f06a41fb86b7ab8128dcf99161d2344
+  install -Dm644 "$(make -s image_name)" "$modulesdir/vmlinuz"
+
+  # Used by mkinitcpio to name the kernel
+  echo "$pkgbase" | install -Dm644 /dev/stdin "$modulesdir/pkgbase"
+
+  echo "Installing modules..."
+  ZSTD_CLEVEL=19 make INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 \
+    DEPMOD=/doesnt/exist modules_install  # Suppress depmod
+
+  # remove build link
+  rm "$modulesdir"/build
+}
+
+_package-headers() {
+  pkgdesc="Headers and scripts for building modules for the $pkgdesc kernel"
+  depends=(
+    binutils
+    glibc
+    libelf
+    libgcc
+    openssl
+    pahole
+    xxhash
+    zlib
+    zstd
+  )
+  provides=(LINUX-HEADERS)
+
+  cd $_srcname
+  local builddir="$pkgdir/usr/lib/modules/$(<version)/build"
+
+  local karch
+  case $CARCH in
+    x86_64) karch=x86 ;;
+    *) echo "Unknown CARCH $CARCH"; exit 1 ;;
+  esac
+
+  echo "Installing build files..."
+  install -Dt "$builddir" -m644 .config Makefile Module.symvers System.map \
+    localversion.* version vmlinux tools/bpf/bpftool/vmlinux.h
+  install -Dt "$builddir/kernel" -m644 kernel/Makefile
+  install -Dt "$builddir/arch/$karch" -m644 arch/$karch/Makefile
+  cp -t "$builddir" -a scripts
+  ln -srt "$builddir" "$builddir/scripts/gdb/vmlinux-gdb.py"
+
+  if [[ $(scripts/config -s CONFIG_HAVE_STACK_VALIDATION) = y ]]; then
+    install -Dt "$builddir/tools/objtool" tools/objtool/objtool
+  fi
+
+  if [[ $(scripts/config -s CONFIG_DEBUG_INFO_BTF_MODULES) = y ]]; then
+    install -Dt "$builddir/tools/bpf/resolve_btfids" tools/bpf/resolve_btfids/resolve_btfids
+  fi
+
+  echo "Installing headers..."
+  cp -t "$builddir" -a include
+  cp -t "$builddir/arch/$karch" -a arch/$karch/include
+  install -Dt "$builddir/arch/$karch/kernel" -m644 arch/$karch/kernel/asm-offsets.s
+
+  install -Dt "$builddir/drivers/md" -m644 drivers/md/*.h
+  install -Dt "$builddir/net/mac80211" -m644 net/mac80211/*.h
+
+  # https://bugs.archlinux.org/task/13146
+  install -Dt "$builddir/drivers/media/i2c" -m644 drivers/media/i2c/msp3400-driver.h
+
+  # https://bugs.archlinux.org/task/20402
+  install -Dt "$builddir/drivers/media/usb/dvb-usb" -m644 drivers/media/usb/dvb-usb/*.h
+  install -Dt "$builddir/drivers/media/dvb-frontends" -m644 drivers/media/dvb-frontends/*.h
+  install -Dt "$builddir/drivers/media/tuners" -m644 drivers/media/tuners/*.h
+
+  # https://bugs.archlinux.org/task/71392
+  install -Dt "$builddir/drivers/iio/common/hid-sensors" -m644 drivers/iio/common/hid-sensors/*.h
+
+  echo "Installing KConfig files..."
+  find . -name 'Kconfig*' -exec install -Dm644 {} "$builddir/{}" \;
+
+  if [[ $(scripts/config -s CONFIG_RUST) = y ]]; then
+    echo "Installing Rust files..."
+    install -Dt "$builddir/rust" -m644 rust/*.rmeta
+    install -Dt "$builddir/rust" rust/*.so
+  fi
+
+  echo "Installing unstripped VDSO..."
+  make INSTALL_MOD_PATH="$pkgdir/usr" vdso_install \
+    link=  # Suppress build-id symlinks
+
+  echo "Removing unneeded architectures..."
+  local arch
+  for arch in "$builddir"/arch/*/; do
+    [[ $arch = */$karch/ ]] && continue
+    echo "Removing $(basename "$arch")"
+    rm -r "$arch"
+  done
+
+  echo "Removing documentation..."
+  rm -r "$builddir/Documentation"
+
+  echo "Removing broken symlinks..."
+  find -L "$builddir" -type l -printf 'Removing %P\n' -delete
+
+  echo "Removing loose objects..."
+  find "$builddir" -type f -name '*.o' -printf 'Removing %P\n' -delete
+
+  echo "Stripping build tools..."
+  local file
+  while read -rd '' file; do
+    case "$(file -Sib "$file")" in
+      application/x-sharedlib\;*)      # Libraries (.so)
+        strip -v $STRIP_SHARED "$file" ;;
+      application/x-archive\;*)        # Libraries (.a)
+        strip -v $STRIP_STATIC "$file" ;;
+      application/x-executable\;*)     # Binaries
+        strip -v $STRIP_BINARIES "$file" ;;
+      application/x-pie-executable\;*) # Relocatable binaries
+        strip -v $STRIP_SHARED "$file" ;;
+    esac
+  done < <(find "$builddir" -type f -perm -u+x ! -name vmlinux -print0)
+
+  echo "Stripping vmlinux..."
+  strip -v $STRIP_STATIC "$builddir/vmlinux"
+
+  echo "Adding symlink..."
+  mkdir -p "$pkgdir/usr/src"
+  ln -sr "$builddir" "$pkgdir/usr/src/$pkgbase"
+}
+
+pkgname=(
+  "$pkgbase"
+  "$pkgbase-headers"
+)
+for _p in "${pkgname[@]}"; do
+  eval "package_$_p() {
+    $(declare -f "_package${_p#$pkgbase}")
+    _package${_p#$pkgbase}
+  }"
+done
+
+# vim:set ts=8 sts=2 sw=2 et:

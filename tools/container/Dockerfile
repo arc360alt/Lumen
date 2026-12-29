@@ -6,7 +6,10 @@ FROM archlinux:base-devel
 RUN pacman -Syu --noconfirm --needed \
       archiso git nodejs npm curl sudo \
       meson ninja glslang wayland-protocols wlroots0.20 wayland libxkbcommon libinput pixman libdrm mesa libxcb xcb-util-wm pkgconf \
+      bc cpio gettext libelf openssl pahole perl python rust rust-bindgen rust-src xxhash ccache \
  && pacman -Scc --noconfirm
+# (the second line: what Lumen's kernel needs, kernel/linux-lumen; ccache keeps its compiled files in
+# ~/.cache/ccache, the lumen-user-cache volume, so a kernel built again after a small change is quick)
 
 # a normal user with the host user's UID/GID, so build/ and out/ stay owned by you; makepkg refuses to run as root
 ARG UID=1000

@@ -8,3 +8,7 @@ Terminal=false
 Type=Application
 Categories=System;Settings;
 Keywords=update;upgrade;lumen;system;
+StartupWMClass=lumen-updater
+# LiquidDesktop: blur behind the window (it's see-through, with 22px rounded corners of its own)
+X-LiquidDesktop-Blur=true
+X-LiquidDesktop-CornerRadius=22

@@ -17,6 +17,8 @@ const pickTheme = () => {
 pickTheme(); setInterval(pickTheme, 60000);
 api.onTheme?.((t) => { ldTheme = t; pickTheme(); });
 if (params.get('opaque') === '1') root.dataset.opaque = 'true';
+// LiquidDesktop blurs behind the window (--blur): its normal translucency (installer.css)
+if (params.get('blur') === '1') root.dataset.blur = 'true';
 
 const S = { pane: 'update', check: null, checking: false, error: '', opts: { upgrade: true, flatpak: true }, run: null, details: false };
 

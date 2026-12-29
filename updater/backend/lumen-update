@@ -216,7 +216,9 @@ plan() {
   sort -o "$PLAN/removed" "$PLAN/removed"
 
   # packages added to the ISO's list since this computer was installed / last updated (the ones not installed yet)
-  local local_pkgs="liquid-desktop-git lumen-installer"
+  # (not the ones built for the ISO, and not Lumen's kernel with its NVIDIA modules or lpkg: update/migrations/0006
+  #  and 0007 install those once Lumen's package repository has them)
+  local local_pkgs="liquid-desktop-git lumen-installer lpkg linux-lumen linux-lumen-headers nvidia-open-dkms"
   grep -Ev '^[[:space:]]*(#|$)' "$REPO_DIR/iso/packages.x86_64" | awk '{print $1}' | sort -u >"$PLAN/pk.new"
   { grep -Ev '^[[:space:]]*(#|$)' "$(base_file packages packages.base)" || true; } | awk '{print $1}' | sort -u >"$PLAN/pk.base"   # (none yet: a system in a folder)
   : >"$PLAN/packages"
@@ -350,7 +352,11 @@ if [ -s "$PLAN/migrations" ]; then
     log "step      $m"
     if ((DRY)); then echo "+ bash update/migrations/$m"; continue; fi
     if [ -z "$R" ]; then
-      LUMEN_REPO_DIR="$REPO_DIR" bash "$REPO_DIR/update/migrations/$m" || die "The update step $m failed. Nothing else was changed; try again later."
+      # exit status 75 (EX_TEMPFAIL): "not yet" (something it needs isn't there yet): not an error, and the step runs
+      # again with the next update instead of being recorded as done
+      rc=0; LUMEN_REPO_DIR="$REPO_DIR" bash "$REPO_DIR/update/migrations/$m" </dev/null || rc=$?
+      if [ "$rc" = 75 ]; then log "step      $m: not yet (again with the next update)"; continue; fi
+      [ "$rc" = 0 ] || die "The update step $m failed. Nothing else was changed; try again later."
     else log "(not run for a system in a folder)"; fi
     echo "$m" >>"$STATE/migrations.done"
   done <"$PLAN/migrations"

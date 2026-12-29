@@ -1,0 +1,17 @@
+# remove from airootfs!
+# Lumen: the font cache, rebuilt in full once every font is installed. mkarchiso builds with SOURCE_DATE_EPOCH (every
+# file and folder gets the same date), and fontconfig checks its cache against folder dates: a cache made early in
+# the install (only a few fonts there yet) then looks current forever, and fonts installed after it (the Nerd Font
+# for the terminal, Noto…) are missing. Only used while the ISO is built (zzzz99 removes this hook from it).
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/share/fonts/*
+
+[Action]
+Description = Rebuilding the whole font cache (Lumen)...
+When = PostTransaction
+Depends = fontconfig
+Exec = /usr/bin/fc-cache -f -s

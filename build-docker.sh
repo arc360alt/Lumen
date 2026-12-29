@@ -3,7 +3,8 @@
 #
 #   ./build-docker.sh                  the same as ./build.sh, in the container: out/lumen-<date>-x86_64.iso
 #   ./build-docker.sh --fast           quicker build for testing: lighter squashfs compression (slightly bigger ISO)
-#   ./build-docker.sh --clean          remove build/ first
+#   ./build-docker.sh --clean          remove build/ first (Lumen's kernel stays cached, in cache/)
+#   ./build-docker.sh --rebuild-kernel build Lumen's kernel again, even if it hasn't changed
 #   ./build-docker.sh --packages-only  stop before mkarchiso
 #   ./build-docker.sh --rebuild-image  rebuild the Arch build environment first (it's also rebuilt when older than 7 days)
 #   ./build-docker.sh --shell          open a shell in the build environment instead
@@ -14,7 +15,7 @@
 #
 # Needs: Docker (Void: sudo xbps-install -S docker && sudo ln -s /etc/sv/docker /var/service/, and be in the docker
 # group), or Podman with CONTAINER=podman (run as root, e.g. sudo -E: mkarchiso needs a privileged container).
-# LIQUID_REPO, LIQUID_BRANCH and LIQUID_OPTDEPENDS_SKIP are passed on to build.sh.
+# LIQUID_REPO, LIQUID_BRANCH, LIQUID_OPTDEPENDS_SKIP, LUMEN_KERNEL_GIT and LUMEN_KERNEL_REF are passed on to build.sh.
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 ENGINE="${CONTAINER:-docker}"
@@ -59,7 +60,8 @@ RUN=("$ENGINE" run --rm --privileged
   -v lumen-pacman-cache:/var/cache/pacman/pkg
   -v lumen-user-cache:/home/builder/.cache
   -e npm_config_cache=/home/builder/.cache/npm
-  -e LIQUID_REPO -e LIQUID_BRANCH -e LIQUID_OPTDEPENDS_SKIP -e TERM)
+  -e CARGO_HOME=/home/builder/.cache/cargo
+  -e LIQUID_REPO -e LIQUID_BRANCH -e LIQUID_OPTDEPENDS_SKIP -e LUMEN_KERNEL_GIT -e LUMEN_KERNEL_REF -e TERM)
 [ -t 0 ] && [ -t 1 ] && RUN+=(-it)
 
 if ((SHELL_ONLY)); then
