@@ -1,6 +1,6 @@
 [Plymouth Theme]
 Name=Lumen
-Description=The Lumen drop on black, with a thin progress bar and a glass passphrase field
+Description=The login screen's wallpaper with the Lumen drop, a thin progress bar and the login screen's glass password field
 ModuleName=script
 
 [script]

@@ -1,0 +1,12 @@
+# Lumen: look for updates about every 6 hours (lumen-update-refresh.service)
+[Unit]
+Description=Look for Lumen updates every 6 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

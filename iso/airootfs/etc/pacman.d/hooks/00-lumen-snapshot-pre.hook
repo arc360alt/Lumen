@@ -1,0 +1,13 @@
+# Lumen: a snapshot of the system before every package change (lumen-snapshots; Btrfs only, nothing otherwise)
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Taking a snapshot of the system (Lumen)...
+When = PreTransaction
+Exec = /usr/bin/lumen-snapshots pacman-pre
+NeedsTargets

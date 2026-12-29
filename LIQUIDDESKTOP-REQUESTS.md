@@ -10,6 +10,8 @@ wlroots + SceneFX) instead of X11 and picom. Lumen has moved to it (`update/migr
   and software rendering for the compositor itself; Lumen no longer passes `LIQUID_PICOM_ARGS`).
 - Done in commit `26ea21d`: **2** (blur for other apps, through their desktop entry; the installer is blurred).
 - Still open, in Wayland terms: **15** (rotation through the compositor instead of xrandr).
+- New: **17** (boot screen hand-over), **18** (Software Update through `lumen-update`), **19** (Time Machine and
+  system snapshots).
 - Done in commit `08019d9`: the PKGBUILD builds again (`-Dwrap_mode` was passed twice), and item **16** below. The
   installer's keyboard test uses `liquid-desktop-keymap`.
 
@@ -229,3 +231,108 @@ changes Xwayland's, and the installer is a Wayland window.
   `/etc/X11/xorg.conf.d/00-keyboard.conf`, when the user hasn't chosen one)
 - a compositor command to change the keymap while running (e.g. `keymap LAYOUT VARIANT OPTIONS` on the IPC socket,
   and a small CLI such as `liquid-desktop-keymap`), so Settings and Lumen's installer can switch it without logging out
+
+## 17. The login screen and the boot screen: one compositor, no flash
+
+Lumen's boot screen (Plymouth) now shows the login screen's wallpaper ("Alpine Lake", `peaks`, the **night** version,
+rendered by `renderer/js/wallpaper/wallpapers.js` itself: `tools/make-branding.sh`) with the Lumen logo. greetd
+runs `plymouth deactivate` just before the greeter: Plymouth lets go of the screen and leaves its picture up. Lumen
+no longer quits Plymouth before greetd (`/etc/systemd/system/greetd.service`, docs/boot.md in Lumen). What's left is
+on the LiquidDesktop side:
+
+**Ask 1: end Plymouth from the greeter, once it has drawn.** When `$LIQUID_PLYMOUTH=1` (Lumen sets it in
+`/etc/greetd/config.toml`, for the greeter and for auto-login), after the first frame with the wallpaper is on
+screen (the greeter window's `ready-to-show`, plus a `requestAnimationFrame`), run:
+
+    plymouth quit --retain-splash
+
+(ignore errors: Plymouth may not be running.) Do the same in the session (auto-login skips the greeter) once the
+desktop's first frame is up. Lumen's `lumen-plymouth-handover.service` ends Plymouth anyway 4 s after the greeter's
+processes appear, at most 20 s after greetd starts, for LiquidDesktop versions without this.
+
+**Ask 2: `liquid-desktop-greeter --compositor`**, a greeter mode of `liquid-compositor` that replaces cage, so the
+login screen, the desktop and the hand-over use one compositor and one cursor theme. In that mode:
+- take over the display mode the screen already has (Plymouth's is the firmware's native mode), without a modeset
+  when it's the same;
+- commit no frame before the greeter's first buffer: no black frame between Plymouth's picture and the login screen.
+  Cage clears the screen to black, with its cursor, while Electron starts. That's the last visible flash: about
+  0.5 s in a VM since the libseat fix below, 2 s before it.
+- don't show the window before the wallpaper is in it: today one frame of the page's plain background colour
+  (dark blue) comes between cage's black and the wallpaper. Showing the window on `ready-to-show` after the
+  wallpaper canvas has drawn, or a `backgroundColor` close to the picture's, would hide it.
+
+(Lumen now starts the greeter with `LIBSEAT_BACKEND=logind`: cage was trying seatd first and writing "Could not
+connect to socket /run/seatd.sock" onto the screen. If `--compositor` uses libseat, it gets the same.)
+
+**Done on Lumen's side:** `/etc/greetd/config.toml` now runs
+`env LIQUID_PLYMOUTH=1 LIBSEAT_BACKEND=logind WLR_NO_HARDWARE_CURSORS=1 XCURSOR_THEME=macOS-Tahoe XCURSOR_SIZE=48 /usr/bin/liquid-desktop-greeter --compositor`
+(live ISO, installer, and update step 0011 for installs whose line is still the installer's). `plymouth deactivate`
+still runs just before it. The greeter is expected to fall back to cage by itself when `liquid-compositor` isn't
+there.
+
+**Ask 3 (small): start from the boot screen's picture.** When `$LIQUID_PLYMOUTH=1` and it's daytime (`night()`
+false), draw the night `peaks` picture first and cross-fade to the day one over about 1 s, so the wallpaper doesn't
+jump from night to day as the login screen appears.
+
+## 18. Software Update: everything in one place (`lumen-update`)
+
+On Lumen (`ID=lumen` in `/etc/os-release` and `lumen-update` on `PATH`), Settings › General › Software Update
+(`sys:updateCheck` in `main/core/system.js`) should show every update from Lumen's back end, instead of only
+LiquidDesktop's GitHub commits. Full contract: Lumen's `docs/updates.md`.
+
+- **Check:** `lumen-update check --json`, without root. It's cached and fast: one line of JSON, exit 0. A "Check
+  now" button adds `--refresh` (3–30 s).
+
+      {"checked": "2026-12-29T09:12:44+01:00",
+       "updates": [{"id": "system:mesa", "name": "mesa", "kind": "system", "from": "1:25.3.1-1", "to": "1:25.3.2-1",
+                    "size": 31457280, "security": false, "reboot": true}, …],
+       "reboot_required": true, "notes_url": "https://github.com/arc360alt/Lumen/compare/…", "errors": []}
+
+  - `kind` is `system` | `desktop` | `flatpak` | `firmware`: one section each. `desktop` is the
+    `liquid-desktop-git` package.
+  - `size` is in bytes or null.
+  - `errors`: `[{source, message}]` for parts that couldn't be checked. Show them small.
+  - Ignore fields you don't know.
+- **Install:** `lumen-update apply --json-progress`, or `--ids id1,id2,…` for a selection. Run it as the user. It
+  asks for the password itself through polkit (`pkexec`, action `org.lumen.update.apply`), so LiquidDesktop's
+  polkit agent (`main/session/polkit.js`) must be running. Don't use sudo.
+  - Choosing any `system`/`desktop` id installs all of them (Arch doesn't support partial upgrades). Show those two
+    sections as one choice. Flatpak apps and firmware can be chosen one by one.
+  - Standard output, one JSON object per line: `{"phase": "snapshot"|"download"|"install"|"firmware"|"cleanup"|"error",
+    "percent": 0-100, "message": "…"}`.
+  - `percent` is for the whole update and never goes down: one progress bar. Show `message` under it.
+  - The last line is always `{"phase": "done", "ok": bool, "snapshot": N|null, "reboot_required": bool}`.
+  - When `ok` is false, show the `error` line's message and, if `snapshot` isn't null, offer
+    `lumen-snapshots rollback N`.
+  - When `reboot_required` is true, offer **Restart** (`systemctl reboot`).
+  - Don't offer to cancel during `install` (stopping pacman mid-way is what the resume service is for).
+
+## 19. Time Machine: system snapshots from `lumen-snapshots`, the snapshot banner, the recovery notice
+
+Today `main/apps/backups.js` reads `snapper -c root --jsonout list` itself, and restores with
+`sudo lumen-snapshots rollback N`. Both keep working. Full contract: Lumen's `docs/snapshots.md`.
+
+- **List:** when `lumen-snapshots list --json` works (exit 0, `available: true`), use it instead. It needs no root
+  and gives snapper's fields plus:
+  - `kind`: `update` | `install` | `remove` | `rollback` | `installed` | `manual`. Show an icon per kind, and treat
+    unknown kinds as `manual`.
+  - `booted`, `important`, and `size` (bytes or null).
+
+  Descriptions are written to be shown as they are ("Before updating 143 packages", "Before installing steam").
+  Pre/post pairs share a description, with "Before"/"After". Showing only `type != "post"` is fine.
+- **Restore:** `lumen-snapshots rollback N`, as the user. polkit (`org.lumen.snapshots.manage`) asks for the
+  password, so sudo isn't needed. On failure it exits non-zero and its last lines (stderr) say why.
+- **Status:** `lumen-snapshots status --json` →
+  `{"available", "live", "booted_snapshot": N|null, "default": N, "pending_rollback", "recovered_from_update",
+  "boot_attempts_left": N|null}`. After a restore, while `pending_rollback` is true, show "Restart to use the
+  restored system" with Restart.
+- **Banner:** when `/run/lumen/snapshot-boot` exists (it holds the snapshot's number), show at the top of the
+  desktop: "You're using the system from <date of that snapshot>. Restore it to keep it, or restart to go back."
+  - **Restore** runs `lumen-snapshots rollback <N>`, then offers Restart.
+  - **Restart** runs `lumen-snapshots boot-normal` (polkit) only when `/run/lumen/recovered-from-update` exists
+    (otherwise the computer would start the recovery again), then `systemctl reboot`.
+
+  This replaces item 14's `findmnt … overlay` check. The live ISO is an overlay too, and that file is only there
+  for snapshots.
+- **After an automatic recovery** (`/run/lumen/recovered-from-update` exists): a notification once per start-up,
+  "Lumen went back to before the update because it didn't start", with the banner above.

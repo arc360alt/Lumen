@@ -1,0 +1,15 @@
+# Lumen: when started from a snapshot, say which one for the desktop: /run/lumen/snapshot-boot (its number), and
+# /run/lumen/recovered-from-update after an automatic recovery
+[Unit]
+Description=Note which snapshot this start-up runs from
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+ConditionKernelCommandLine=lumen.snapshot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/lumen-snapshots boot-state
+
+[Install]
+WantedBy=sysinit.target

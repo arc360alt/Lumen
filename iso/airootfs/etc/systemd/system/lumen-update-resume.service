@@ -1,0 +1,17 @@
+# Lumen: an update stopped half way (power cut, crash): finish it before the login screen starts, from the packages
+# it had already downloaded. (If the system can't even start that far, the start-up menu's counter starts the
+# snapshot from before the update instead: lumen-snapshots arm.)
+[Unit]
+Description=Finish an interrupted Lumen update
+ConditionPathExists=/var/lib/lumen-update/in-progress
+After=local-fs.target plymouth-start.service
+Before=display-manager.service greetd.service lumen-boot-check.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/lumen-update resume
+TimeoutStartSec=45min
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

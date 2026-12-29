@@ -1,0 +1,5 @@
+#!/bin/sh
+# Lumen: count the start-ups after an update; three that don't reach the desktop and the computer starts the system
+# from before the update (lumen-snapshots arm / boot-ok, docs/snapshots.md). Prints nothing without snapshots.
+[ -x /usr/bin/lumen-snapshots ] && exec /usr/bin/lumen-snapshots grub-script bootcount 2>/dev/null
+exit 0

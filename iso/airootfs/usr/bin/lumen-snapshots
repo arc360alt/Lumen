@@ -1,26 +1,52 @@
 #!/usr/bin/env bash
-# lumen-snapshots — snapshots of the system on Btrfs (snapper), and going back to one.
+# lumen-snapshots — snapshots of the system on Btrfs (snapper), the start-up menu's entries for them, and going back.
 #
-#   lumen-snapshots status                         set up or not (exit code 0 = set up); no root needed
-#   lumen-snapshots list                           the snapshots
-#   sudo lumen-snapshots create "<description>"    take one now (prints its number)
-#   sudo lumen-snapshots rollback <number>         make that snapshot the system, from the next start-up on
-#   sudo lumen-snapshots cleanup                   delete the systems kept by earlier rollbacks
-#   sudo lumen-snapshots setup [--no-rebuild]      set snapshots up (the installer and update step 0003 run it)
+#   lumen-snapshots status [--json]                set up or not (exit code 0 = set up); booted snapshot, pending rollback
+#   lumen-snapshots list [--json]                  the snapshots (--json: snapper's fields plus kind, booted, size)
+#   lumen-snapshots create [options] "<text>"      take one now (prints its number)
+#        --kind update|install|remove|manual       what it's for (userdata lumen=<kind>; LiquidDesktop shows an icon)
+#        --important  --pre  --post <pre number>   kept longer / the first or second half of a before-after pair
+#   lumen-snapshots rollback <number>              make that snapshot the system, from the next start-up on
+#   lumen-snapshots cleanup                        delete the systems kept by earlier rollbacks
+#   lumen-snapshots setup [--no-rebuild]           set snapshots up (the installer and update steps run it)
+#   lumen-snapshots boot-entries                   rewrite the start-up menu's snapshot entries
+#   lumen-snapshots boot-normal                    after an automatic recovery: start the normal system again next time
+#   lumen-snapshots arm | boot-check | boot-ok     start-up counting (lumen-update and systemd units run these)
 #
-# How it works: the system is the Btrfs subvolume @, snapshots live in @snapshots (mounted at /.snapshots).
-# snapper takes one before and after every pacman transaction (snap-pac) and Software Update takes one before
-# every Lumen update. grub-btrfs lists them in the start-up menu ("Lumen snapshots"). A snapshot started from
-# there runs with a temporary writable layer (systemd.volatile=overlay, the lumen-snapshots initramfs hook), so
-# nothing you do in it is kept: check that things work, then run "sudo lumen-snapshots rollback <number>".
-# /home, /var/log, the package cache and /swap are their own subvolumes: never in a snapshot, never rolled back.
+# Commands that change something need root; run as yourself they ask for your password (polkit, pkexec).
+#
+# How it works: the system is the Btrfs subvolume @, snapshots live in @snapshots (mounted at /.snapshots). One is
+# taken before and after every pacman transaction (pacman hooks: /usr/share/libalpm/hooks/*lumen-snapshot*) and
+# before and after every Lumen update. The start-up menu lists the newest five and "Lumen — before the last update"
+# (/boot/grub/lumen-snapshots.cfg, rewritten whenever /.snapshots changes). A snapshot started from there runs with a
+# temporary writable layer (systemd.volatile=overlay, the lumen-snapshots initramfs hook), so nothing done in it is
+# kept: check that things work, then restore it ("rollback").
+# After an update, the next start-ups are counted (a counter GRUB itself lowers, on the EFI or /boot partition): if
+# the desktop doesn't come up three times in a row, the computer starts "before the last update" by itself.
+# Not in snapshots, never rolled back: /home, /var/log, /var/cache, /var/tmp, /var/lib/flatpak and /swap (their own
+# subvolumes). See docs/snapshots.md.
 set -euo pipefail
 export LC_ALL=C.UTF-8
 
+SELF="$(readlink -f "$0")"
+ARGV=("$@")
+RUN=/run/lumen
+STASH=/boot/lumen-kernels          # kernels kept for snapshots, when /boot isn't part of them
+MENU_FILE=lumen-snapshots.cfg      # in /boot/grub
+MENU_COUNT=5
+
 die() { echo "lumen-snapshots: $*" >&2; exit 1; }
-need_root() { [ "$(id -u)" = 0 ] || die "this needs root: sudo lumen-snapshots $CMD"; }
 in_chroot() { systemd-detect-virt --chroot >/dev/null 2>&1; }
-snapper_() { snapper --no-dbus -c root "$@"; }
+root_fs() { findmnt -no FSTYPE / 2>/dev/null || true; }
+need_root() {
+  [ "$(id -u)" = 0 ] && return 0
+  # as yourself: through polkit (org.lumen.snapshots.manage), which asks for an administrator's password
+  if command -v pkexec >/dev/null && [ -f /usr/share/polkit-1/actions/org.lumen.snapshots.policy ]; then
+    exec pkexec "$SELF" "${ARGV[@]}"
+  fi
+  die "this needs root: sudo lumen-snapshots $CMD"
+}
+snapper_() { if [ "$(id -u)" = 0 ]; then snapper --no-dbus -c root "$@"; else snapper -c root "$@"; fi; }
 # the Btrfs device behind a mount point ("/dev/nvme0n1p2[/@]" → "/dev/nvme0n1p2")
 btrfs_dev() { local m; for m in "$@"; do
   [ "$(findmnt -no FSTYPE "$m" 2>/dev/null)" = btrfs ] && { findmnt -no SOURCE "$m" | sed 's/\[.*\]$//'; return 0; }
@@ -31,34 +57,345 @@ mount_top() { TOP="$(mktemp -d /tmp/lumen-btrfs.XXXXXX)"; mount -o subvolid=5 "$
 setkv() {
   if grep -qE "^#?[[:space:]]*$2=" "$1"; then sed -i -E "s|^#?[[:space:]]*$2=.*|$2=\"$3\"|" "$1"; else printf '%s="%s"\n' "$2" "$3" >>"$1"; fi
 }
-is_setup() { [ "$(findmnt -no FSTYPE / 2>/dev/null)" = btrfs ] && [ -f /etc/snapper/configs/root ] && mountpoint -q /.snapshots; }
+is_setup() { [ "$(root_fs)" = btrfs ] && [ -f /etc/snapper/configs/root ] && mountpoint -q /.snapshots; }
+is_live() { [ -d /run/archiso ]; }
+# the snapshot this start-up runs from (started from the start-up menu), if any
+booted_snapshot() {
+  [ "$(root_fs)" = overlay ] || return 1
+  local n
+  n="$(sed -n 's/.*\blumen\.snapshot=\([0-9]\+\).*/\1/p' /proc/cmdline)"
+  # entries written by grub-btrfs (before Lumen's own)
+  [ -n "$n" ] || n="$(sed -n 's#.*rootflags=subvol=/\{0,1\}@snapshots/\([0-9]\+\)/snapshot.*#\1#p' /proc/cmdline)"
+  [ -n "$n" ] && echo "$n"
+}
+# /boot is a file system of its own (the EFI partition, or a /boot partition): then it isn't in the snapshots
+boot_separate() { mountpoint -q /boot; }
+pretty_date() { [ -n "$1" ] || return 0; date -d "$1" '+%-d %B %Y, %H:%M' 2>/dev/null || echo "$1"; }
 
+# ------------------------------------------------------------------ the start-up counter
+# A GRUB environment file GRUB can write to itself: on FAT (the EFI partition) or ext4, never on Btrfs or encrypted.
+bootenv() {
+  local d
+  for d in /efi /boot/efi /boot; do
+    mountpoint -q "$d" 2>/dev/null || continue
+    case "$(findmnt -no FSTYPE "$d")" in
+      vfat) [ -d "$d/EFI" ] && { echo "$d/EFI/Lumen/lumen-boot.env"; return 0; } ;;
+      ext2|ext3|ext4) [ "$d" = /boot ] && { echo /boot/grub/lumen-boot.env; return 0; } ;;
+    esac
+  done
+  return 1
+}
+env_get() { local f; f="$(bootenv)" && [ -f "$f" ] && grub-editenv "$f" list 2>/dev/null | sed -n "s/^$1=//p" || true; }
+env_set() { local f; f="$(bootenv)" || return 1; mkdir -p "$(dirname "$f")"; [ -f "$f" ] || grub-editenv "$f" create; grub-editenv "$f" "$@"; }
+
+# ------------------------------------------------------------------ what a snapshot is for
+# lumen=<kind> in its userdata; snapshots from before (snap-pac, older Lumen updates) by their description
+JQ_KIND='def kind: (.userdata // {}) as $u
+  | if ($u.lumen // "") != "" then $u.lumen
+    elif (.description // "") | test("Lumen update|^Before updating|^pacman .*(-S[a-z]*u|--sysupgrade)") then "update"
+    elif (.description // "") | test("^Before removing|^pacman .*(-R|--remove)") then "remove"
+    elif (.description // "") | test("^Before installing|^pacman ") then "install"
+    elif (.description // "") == "Lumen installed" then "installed"
+    else "manual" end;'
+
+snapshots_json() {   # snapper's list as JSON: [{number, type, date, description, userdata, ...}] (number > 0)
+  local raw
+  raw="$(snapper_ --jsonout list --columns number,type,pre-number,date,user,cleanup,description,userdata,used-space 2>/dev/null)" \
+    || raw="$(snapper_ --jsonout list 2>/dev/null)" || raw='{"root":[]}'
+  jq -c '[(.root // .[keys[0]] // [])[] | select(.number > 0)]' <<<"$raw" 2>/dev/null || echo '[]'
+}
+
+# ------------------------------------------------------------------ kernels for snapshot entries
+declare -A CUR_KVER=()
+current_kver() {   # pkgbase → the version of that kernel in /boot now
+  if [ -z "${CUR_KVER[$1]+x}" ]; then
+    local m v=""
+    for m in /usr/lib/modules/*/; do
+      [ "$(cat "$m/pkgbase" 2>/dev/null)" = "$1" ] && [ -f "$m/vmlinuz" ] && cmp -s "$m/vmlinuz" "/boot/vmlinuz-$1" && { v="$(basename "$m")"; break; }
+    done
+    CUR_KVER[$1]="$v"
+  fi
+  [ -n "${CUR_KVER[$1]}" ] && echo "${CUR_KVER[$1]}"
+}
+snap_kver() {   # snapshot dir → "pkgbase kver" of its kernel (Lumen's own first)
+  local m pb best=""
+  for m in "$1"/usr/lib/modules/*/; do
+    [ -f "$m/pkgbase" ] || continue
+    pb="$(cat "$m/pkgbase")"
+    [ -z "$best" ] || [ "$pb" = linux-lumen ] && best="$pb $(basename "$m")"
+  done
+  [ -n "$best" ] && echo "$best"
+}
+# the kernel and start-up image a snapshot starts with: "<vmlinuz> <initramfs> <kver>", or nothing when they're gone
+snap_kernel() {
+  local S="/.snapshots/$1/snapshot" pb kv k i
+  read -r pb kv < <(snap_kver "$S") || return 1
+  if ! boot_separate; then k="$S/boot/vmlinuz-$pb"; i="$S/boot/initramfs-$pb.img"
+  elif [ "$kv" = "$(current_kver "$pb" || true)" ]; then k="/boot/vmlinuz-$pb"; i="/boot/initramfs-$pb.img"
+  else k="$STASH/$kv/vmlinuz"; i="$STASH/$kv/initramfs.img"; fi
+  [ -f "$k" ] && [ -f "$i" ] && echo "$k $i $kv"
+}
+# keep the kernel /boot has now for the snapshot about to be taken (only when /boot isn't in the snapshots)
+stash_kernel() {   # pkgbase
+  boot_separate || return 0
+  local kv dst need free
+  kv="$(current_kver "$1")" || return 0
+  dst="$STASH/$kv"
+  [ -f "$dst/vmlinuz" ] && [ -f "$dst/initramfs.img" ] && return 0
+  [ -f "/boot/initramfs-$1.img" ] || return 0
+  need=$(( $(stat -c %s "/boot/vmlinuz-$1") + $(stat -c %s "/boot/initramfs-$1.img") + 64 * 1024 * 1024 ))
+  free=$(df --output=avail -B1 /boot | tail -1)
+  if [ "$free" -lt "$need" ]; then echo "Not enough room in /boot to keep kernel $kv for the snapshot: it won't be in the start-up menu."; return 0; fi
+  mkdir -p "$dst"
+  cp "/boot/vmlinuz-$1" "$dst/vmlinuz.tmp" && cp "/boot/initramfs-$1.img" "$dst/initramfs.img.tmp" \
+    && mv "$dst/vmlinuz.tmp" "$dst/vmlinuz" && mv "$dst/initramfs.img.tmp" "$dst/initramfs.img" \
+    || { rm -rf "$dst"; echo "Couldn't keep kernel $kv for the snapshot."; }
+}
+
+gq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }   # a GRUB (sh-style) quoted string
+boot_cmdline() {   # the normal kernel command line, minus what a snapshot start-up mustn't have
+  local c
+  c="$( [ -f /etc/default/grub ] && . /etc/default/grub; echo "${GRUB_CMDLINE_LINUX:-} ${GRUB_CMDLINE_LINUX_DEFAULT:-}" )"
+  local out=() w
+  for w in $c; do case "$w" in rootflags=*|resume=*|resume_offset=*|systemd.volatile=*|lumen.*) ;; *) out+=("$w") ;; esac; done
+  echo "${out[*]}"
+}
+entry() {   # number title id extra-args → a menuentry
+  local n="$1" title="$2" id="$3" extra="$4" k i kv uuid
+  read -r k i kv < <(snap_kernel "$n") || return 1
+  uuid="$(grub-probe --target=fs_uuid "$k" 2>/dev/null)" || return 1
+  cat <<EOF
+menuentry $(gq "$title") --class lumen --class gnu-linux --id $id {
+	insmod part_gpt
+	insmod part_msdos
+	insmod btrfs
+	insmod fat
+	insmod ext2
+	search --no-floppy --fs-uuid --set=root $uuid
+	echo $(gq "Starting the system from snapshot $n ($kv)…")
+	linux $(grub-mkrelpath "$k") root=UUID=$ROOT_UUID rootflags=subvol=@snapshots/$n/snapshot ro systemd.volatile=overlay lumen.snapshot=$n noresume $CMDLINE $extra
+	initrd $(grub-mkrelpath "$i")
+}
+EOF
+}
+
+boot_entries() {
+  is_setup || return 0
+  booted_snapshot >/dev/null && return 0          # started from a snapshot: its /boot is a temporary copy
+  [ -d /boot/grub ] && command -v grub-mkrelpath >/dev/null || return 0
+  ROOT_UUID="$(findmnt -no UUID /.snapshots)"
+  CMDLINE="$(boot_cmdline)"
+  local list n t d desc kind last_update="" out tmp count=0 used=()
+  list="$(snapshots_json | jq -r "$JQ_KIND"' .[] | select(.type != "post") | [.number, .date, kind, (.description // "")] | @tsv' | sort -t$'\t' -k1,1nr)"
+  out="# Written by lumen-snapshots boot-entries ($(date '+%F %T')): the system's snapshots. Don't edit; it's rewritten."$'\n'
+  # "Lumen — before the last update": the newest update snapshot that can still start
+  while IFS=$'\t' read -r n d kind desc; do
+    [ -n "$n" ] && [ "$kind" = update ] || continue
+    if t="$(entry "$n" "Lumen — before the last update ($(pretty_date "$d"))" lumen-before-update '${lumen_recovery}')"; then
+      out+="$t"$'\n'; last_update="$n"; used+=("$n"); break
+    fi
+  done <<<"$list"
+  local sub=""
+  while IFS=$'\t' read -r n d kind desc; do
+    [ -n "$n" ] && [ "$count" -lt "$MENU_COUNT" ] || continue
+    t="$(entry "$n" "$(pretty_date "$d") — ${desc:-snapshot $n}" "lumen-snapshot-$n" '')" || continue
+    sub+="$(sed 's/^/\t/' <<<"$t")"$'\n'; count=$((count + 1)); used+=("$n")
+  done <<<"$list"
+  [ -n "$sub" ] && out+="submenu 'Lumen snapshots' --id lumen-snapshots {"$'\n'"$sub}"$'\n'
+  tmp="/boot/grub/.$MENU_FILE.tmp"
+  printf '%s' "$out" >"$tmp" && mv -f "$tmp" "/boot/grub/$MENU_FILE"
+  # kernels kept for snapshots that are gone
+  if [ -d "$STASH" ]; then
+    local keep=" " kv dir
+    for n in $(jq -r '.[].number' <<<"$(snapshots_json)"); do read -r _ kv < <(snap_kver "/.snapshots/$n/snapshot") && keep+="$kv "; done
+    for dir in "$STASH"/*/; do [ -d "$dir" ] || continue; kv="$(basename "$dir")"; [[ "$keep" == *" $kv "* ]] || rm -rf "$dir"; done
+  fi
+  echo "Start-up menu: ${count} snapshot(s)$([ -n "$last_update" ] && echo ", “before the last update” is snapshot $last_update")."
+}
+
+grub_script() {   # what /etc/grub.d/{01_lumen_bootcount,11_lumen_snapshots} add to grub.cfg
+  case "${1:-}" in
+  bootcount)
+    local f uuid rel
+    f="$(bootenv)" || return 0
+    mkdir -p "$(dirname "$f")"; [ -f "$f" ] || grub-editenv "$f" create
+    uuid="$(grub-probe --target=fs_uuid "$f")" || return 0
+    rel="$(grub-mkrelpath "$f")"
+    cat <<EOF
+# Lumen: after an update, count the start-ups (lumen-snapshots arm); three that don't reach the desktop and the
+# computer starts the system from before the update. lumen-boot-ok.service stops the counting once it works.
+insmod fat
+insmod ext2
+if search --no-floppy --fs-uuid --set=lumen_envdev $uuid; then
+  set lumen_env="(\$lumen_envdev)$rel"
+  if [ -f "\$lumen_env" ]; then
+    load_env --file "\$lumen_env" --skip-sig lumen_tries
+    if [ "\$lumen_tries" = 3 ]; then set lumen_tries=2; save_env --file "\$lumen_env" lumen_tries
+    elif [ "\$lumen_tries" = 2 ]; then set lumen_tries=1; save_env --file "\$lumen_env" lumen_tries
+    elif [ "\$lumen_tries" = 1 ]; then set lumen_tries=0; save_env --file "\$lumen_env" lumen_tries
+    elif [ "\$lumen_tries" = 0 ]; then set default=lumen-before-update; set lumen_recovery=lumen.recovered=1
+    fi
+    # the last start-up after an update didn't get to the desktop: show the menu, even when it's normally hidden
+    if [ "\$lumen_tries" = 1 -o "\$lumen_tries" = 0 ]; then
+      set timeout_style=menu
+      if [ "\$timeout" = 0 ]; then set timeout=5; fi
+    fi
+  fi
+fi
+EOF
+    ;;
+  menu)
+    [ "$(id -u)" = 0 ] && is_setup && boot_entries >/dev/null 2>&1 || true
+    cat <<'EOF'
+# Lumen: the system's snapshots (lumen-snapshots boot-entries writes this file whenever they change)
+if [ -f "${prefix}/lumen-snapshots.cfg" ]; then source "${prefix}/lumen-snapshots.cfg"; fi
+EOF
+    ;;
+  esac
+}
+
+# ------------------------------------------------------------------ taking one
+create() {   # [--kind K] [--important] [--pre | --post N] <description>
+  local kind=manual important=0 type=single pre="" desc="" ud
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --kind) kind="${2:?}"; shift ;;
+      --important) important=1 ;;
+      --pre) type=pre ;;
+      --post) type=post; pre="${2:?}"; shift ;;
+      *) desc="$1" ;;
+    esac
+    shift
+  done
+  [[ "$kind" =~ ^[a-z]+$ ]] || die "a kind is a word: update, install, remove or manual."
+  # by hand (lumen-snapshots create "…") snapshots are important, as before
+  [ "$kind" = manual ] && important=1
+  ud="lumen=$kind"; ((important)) && ud="important=yes,$ud"
+  local args=(create --print-number --cleanup-algorithm number --userdata "$ud" -d "${desc:-Taken by hand}")
+  [ "$type" = pre ] && args+=(--type pre)
+  [ "$type" = post ] && args+=(--type post --pre-number "$pre")
+  snapper_ "${args[@]}"
+}
+
+# ------------------------------------------------------------------ pacman's hooks
+# who ran the transaction: pacman's own command line (the hook's parent), read for what it does and to what
+pacman_cmd() {
+  OP="" SYSUP=0 NAMES=()
+  local a skip=0 l
+  [ -r "/proc/$PPID/cmdline" ] || return 0
+  [[ "$(basename "$(tr '\0' '\n' <"/proc/$PPID/cmdline" | head -1)")" == pacman ]] || return 0
+  while IFS= read -r a; do
+    ((skip)) && { skip=0; continue; }
+    case "$a" in
+      --sync) OP=S ;; --upgrade) OP=U ;; --remove) OP=R ;; --sysupgrade) SYSUP=1 ;;
+      --config|--dbpath|--root|--cachedir|--logfile|--gpgdir|--hookdir|--arch|--ignore|--ignoregroup|--assume-installed|--overwrite|--print-format|--color|--sysroot|-r|-b) skip=1 ;;
+      --*) ;;
+      -*) l="${a#-}"
+          [[ "$l" == *S* ]] && OP=S; [[ "$l" == *U* ]] && OP=U; [[ "$l" == *R* ]] && OP=R
+          [ "$OP" = S ] && [[ "$l" == *u* ]] && SYSUP=1 ;;
+      *) NAMES+=("${a##*/}") ;;
+    esac
+  done < <(tr '\0' '\n' <"/proc/$PPID/cmdline" | tail -n +2)
+}
+names_text() {   # a, b and 3 more
+  local n=$#
+  case $n in 0) echo "packages" ;; 1) echo "$1" ;; 2) echo "$1 and $2" ;; 3) echo "$1, $2 and $3" ;; *) echo "$1, $2 and $((n - 2)) more" ;; esac
+}
+pacman_pre() {
+  [ "${LUMEN_SNAPSHOT_SKIP:-}" = 1 ] && exit 0      # lumen-update apply takes its own pair
+  is_setup || exit 0
+  in_chroot && exit 0
+  [ -e /usr/share/libalpm/hooks/05-snap-pac-pre.hook ] && exit 0   # snap-pac (older installs) does it
+  local T=() t desc kind=install important=0 n pb
+  mapfile -t T
+  pacman_cmd
+  if ((SYSUP)); then
+    kind=update important=1; desc="Before updating ${#T[@]} package$([ ${#T[@]} = 1 ] || echo s)"
+  elif [ "$OP" = R ]; then
+    kind=remove
+    if [ ${#NAMES[@]} -gt 0 ]; then desc="Before removing $(names_text "${NAMES[@]}")"; else desc="Before removing $(names_text "${T[@]}")"; fi
+  elif [ "$OP" = U ] || [ ${#NAMES[@]} = 0 ]; then
+    desc="Before installing $(names_text "${T[@]}")"
+  else
+    desc="Before installing $(names_text "${NAMES[@]}")"
+  fi
+  # the kernel or what starts the system: kept longer; and the kernel itself, when /boot isn't in the snapshot
+  for t in "${T[@]}"; do
+    case "$t" in linux|linux-*|*-dkms|nvidia*|systemd|glibc|mkinitcpio|grub|mesa) important=1 ;; esac
+  done
+  for pb in $(cat /usr/lib/modules/*/pkgbase 2>/dev/null | sort -u); do
+    for t in "${T[@]}"; do [ "$t" = "$pb" ] && stash_kernel "$pb"; done
+  done
+  local opts=(--pre --kind "$kind"); ((important)) && opts+=(--important)
+  if n="$(create "${opts[@]}" "$desc" 2>/dev/null)" && [ -n "$n" ]; then
+    mkdir -p "$RUN"; printf '%s\n%s\n%s\n' "$n" "$kind" "$desc" >"$RUN/pacman-pre"
+    echo "Snapshot $n: $desc"
+  else
+    echo "Couldn't take a snapshot before this change (carrying on)."
+  fi
+}
+pacman_post() {
+  [ -f "$RUN/pacman-pre" ] || exit 0
+  local n kind desc m
+  { read -r n; read -r kind; read -r desc; } <"$RUN/pacman-pre"
+  rm -f "$RUN/pacman-pre"
+  m="$(create --post "$n" --kind "$kind" "${desc/#Before/After}" 2>/dev/null)" && echo "Snapshot $m: ${desc/#Before/After}" || true
+}
+
+# ------------------------------------------------------------------ the commands
 CMD="${1:-status}"; shift || true
+JSON=0
+case "$CMD" in status|list) [ "${1:-}" = --json ] && JSON=1 ;; esac
+
 case "$CMD" in
 status)
+  if ((JSON)); then
+    b="$(booted_snapshot || true)"
+    p="$(cat "$RUN/pending-rollback" 2>/dev/null || true)"
+    tries="$(env_get lumen_tries 2>/dev/null || true)"
+    avail=false; { is_setup || [ -n "$b" ]; } && avail=true
+    jq -nc --argjson avail "$avail" --arg b "$b" --arg p "$p" --arg tries "$tries" \
+      --argjson rec "$([ -f "$RUN/recovered-from-update" ] && echo true || echo false)" \
+      --argjson live "$(is_live && echo true || echo false)" \
+      '{available: $avail, live: $live,
+        booted_snapshot: (if $b == "" then null else ($b | tonumber) end),
+        default: (if $p == "" then 0 else ($p | tonumber) end),
+        pending_rollback: ($p != ""), recovered_from_update: $rec,
+        boot_attempts_left: (if $tries == "" then null else ($tries | tonumber) end)}'
+    exit 0
+  fi
   if is_setup; then echo "Snapshots are on: $(find /.snapshots -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l) kept in /.snapshots."; exit 0; fi
-  [ "$(findmnt -no FSTYPE / 2>/dev/null)" = overlay ] && { echo "Started from a snapshot: nothing done here is kept. To keep it: sudo lumen-snapshots rollback <number>"; exit 0; }
-  [ "$(findmnt -no FSTYPE / 2>/dev/null)" = btrfs ] && { echo "Snapshots aren't set up yet: sudo lumen-snapshots setup"; exit 1; }
-  echo "Snapshots need Btrfs; this system is on $(findmnt -no FSTYPE / 2>/dev/null || echo "an unknown file system")."; exit 1
+  if b="$(booted_snapshot)"; then echo "Started from snapshot $b: nothing done here is kept. To keep it: sudo lumen-snapshots rollback $b"; exit 0; fi
+  [ "$(root_fs)" = overlay ] && { echo "This is a live system or a snapshot: nothing done here is kept."; exit 0; }
+  [ "$(root_fs)" = btrfs ] && { echo "Snapshots aren't set up yet: sudo lumen-snapshots setup"; exit 1; }
+  echo "Snapshots need Btrfs; this system is on $(root_fs || echo "an unknown file system")."; exit 1
   ;;
 
 list)
-  [ -f /etc/snapper/configs/root ] || die "snapshots aren't set up."
-  if [ "$(id -u)" = 0 ]; then snapper_ list; else snapper -c root list; fi
+  [ -f /etc/snapper/configs/root ] || {
+    ((JSON)) && { echo '{"available":false,"snapshots":[]}'; exit 0; }
+    die "snapshots aren't set up."; }
+  if ((JSON)); then
+    b="$(booted_snapshot || true)"
+    snapshots_json | jq -c --arg b "$b" "$JQ_KIND"'
+      {available: true, snapshots: [.[] | . + {kind: kind, booted: ((.number | tostring) == $b),
+        important: ((.userdata // {}).important == "yes"),
+        size: (if (.["used-space"] // 0) > 0 then .["used-space"] else null end)}]}'
+  else snapper_ list; fi
   ;;
 
 create)
   need_root
   is_setup || die "snapshots aren't set up."
-  snapper_ create --print-number --cleanup-algorithm number --userdata important=yes -d "${1:-Taken by hand}"
+  create "$@"
   ;;
 
 setup)
   need_root
   REBUILD=1; [ "${1:-}" = --no-rebuild ] && REBUILD=0
-  fs="$(findmnt -no FSTYPE / 2>/dev/null || true)"
+  fs="$(root_fs)"
   [ "$fs" = btrfs ] || { echo "The system is on ${fs:-an unknown file system}, not Btrfs: no snapshots."; exit 0; }
-  command -v snapper >/dev/null || die "snapper isn't installed (sudo pacman -S snapper snap-pac grub-btrfs inotify-tools)."
+  command -v snapper >/dev/null || die "snapper isn't installed (sudo pacman -S snapper)."
   DEV="$(btrfs_dev /)"
   UUID_="$(blkid -s UUID -o value "$DEV")"
   # 1. @snapshots, mounted at /.snapshots (outside @, so rolling back @ never loses the snapshots)
@@ -76,7 +413,7 @@ setup)
     mount /.snapshots
   fi
   chmod 750 /.snapshots
-  # 2. snapper: only numbered snapshots (pacman, updates), the last 10 (5 marked important) kept
+  # 2. snapper: only numbered snapshots (pacman, updates); about 10 important ones (updates, kernels) and 5 others kept
   if [ ! -f /etc/snapper/configs/root ]; then
     install -Dm640 /usr/share/snapper/config-templates/default /etc/snapper/configs/root
   fi
@@ -87,74 +424,163 @@ setup)
   setkv "$C" SYNC_ACL yes
   setkv "$C" TIMELINE_CREATE no
   setkv "$C" NUMBER_CLEANUP yes
-  setkv "$C" NUMBER_LIMIT 10
-  setkv "$C" NUMBER_LIMIT_IMPORTANT 5
+  setkv "$C" NUMBER_LIMIT 5
+  setkv "$C" NUMBER_LIMIT_IMPORTANT 10
   [ -f /etc/conf.d/snapper ] || printf 'SNAPPER_CONFIGS=""\n' >/etc/conf.d/snapper
   grep -qE '^SNAPPER_CONFIGS="([^"]* )?root( [^"]*)?"' /etc/conf.d/snapper || {
     cur="$(sed -n 's/^SNAPPER_CONFIGS="\(.*\)"/\1/p' /etc/conf.d/snapper)"
     setkv /etc/conf.d/snapper SNAPPER_CONFIGS "$(echo "root $cur" | xargs)"
   }
-  # 3. the start-up menu: a "Lumen snapshots" submenu, each started with a temporary writable layer
-  if [ -f /etc/default/grub-btrfs/config ]; then
-    setkv /etc/default/grub-btrfs/config GRUB_BTRFS_SUBMENUNAME "Lumen snapshots"
-    setkv /etc/default/grub-btrfs/config GRUB_BTRFS_SNAPSHOT_KERNEL_PARAMETERS "systemd.volatile=overlay"
-  fi
-  # the initramfs part of that layer (systemd-based start-up images only; Lumen's always are)
-  if cat /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null | grep -qE '^[[:space:]]*HOOKS(\+)?=.*\bsystemd\b'; then
+  # 3. the start-up menu: Lumen's own entries (/etc/grub.d/11_lumen_snapshots); grub-btrfs's, if it's still
+  #    installed, would list every snapshot twice
+  [ -f /etc/grub.d/41_snapshots-btrfs ] && chmod -x /etc/grub.d/41_snapshots-btrfs
+  systemctl disable grub-btrfsd.service >/dev/null 2>&1 || true
+  in_chroot || systemctl stop grub-btrfsd.service >/dev/null 2>&1 || true
+  # the initramfs part of starting a snapshot (systemd-based start-up images only; Lumen's always are)
+  if grep -qhE '^[[:space:]]*HOOKS(\+)?=.*\bsystemd\b' /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null; then
     printf '# Written by lumen-snapshots: starting snapshots from the start-up menu (systemd.volatile=overlay)\nHOOKS+=(lumen-snapshots)\n' \
       >/etc/mkinitcpio.conf.d/30-lumen-snapshots.conf
   fi
-  systemctl enable snapper-cleanup.timer grub-btrfsd.service >/dev/null 2>&1 || true
-  in_chroot || systemctl start snapper-cleanup.timer grub-btrfsd.service >/dev/null 2>&1 || true
+  # 4. the start-up counter's file, and the units: menu entries when snapshots change, start-up checks
+  if f="$(bootenv)"; then mkdir -p "$(dirname "$f")"; [ -f "$f" ] || grub-editenv "$f" create; fi
+  systemctl enable snapper-cleanup.timer lumen-snapshots-menu.path lumen-boot-check.service lumen-boot-ok.service >/dev/null 2>&1 || true
+  in_chroot || systemctl start snapper-cleanup.timer lumen-snapshots-menu.path >/dev/null 2>&1 || true
   if ((REBUILD)); then
     mkinitcpio -P
     grub-mkconfig -o /boot/grub/grub.cfg
   fi
-  echo "Snapshots are set up: one before and after every package change and before every Lumen update."
+  echo "Snapshots are set up: one before and after every package change and every Lumen update."
   ;;
 
 rollback)
-  need_root
   N="${1:-}"
   [[ "$N" =~ ^[0-9]+$ ]] || die "which snapshot? (lumen-snapshots list shows the numbers)"
+  need_root
+  is_live && die "this is the live system: there's nothing to restore here."
   DEV="$(btrfs_dev /.snapshots /var/log /)" || die "can't find the Btrfs file system."
+  [ -d "/.snapshots/$N/snapshot" ] || die "there's no snapshot $N."
   mount_top "$DEV"
   SNAP="$TOP/@snapshots/$N/snapshot"
   [ -d "$SNAP" ] || die "there's no snapshot $N."
   [ -d "$TOP/@" ] || die "there's no @ subvolume; this system wasn't set up by Lumen."
   STAMP="$(date +%Y-%m-%d_%H%M%S)"
-  # the system you have now is kept (renamed), and a writable copy of the snapshot becomes @
-  mv "$TOP/@" "$TOP/@before-rollback-$STAMP"
-  btrfs subvolume snapshot "$SNAP" "$TOP/@" >/dev/null
-  echo "Snapshot $N is the system from the next start-up."
-  # the kernel: when /boot is the EFI partition it isn't in the snapshot, so put the snapshot's kernel and a
-  # matching start-up image there (a snapshot from before a kernel update needs the older kernel)
-  if [ "$(findmnt -no FSTYPE /boot 2>/dev/null)" = vfat ]; then
-    echo "Putting the snapshot's kernel in /boot…"
-    NEW="$(mktemp -d /tmp/lumen-rollback.XXXXXX)"
-    mount -o subvol=@ "$DEV" "$NEW"
-    mount --bind /boot "$NEW/boot"
-    for m in "$NEW"/usr/lib/modules/*/; do
-      [ -f "$m/pkgbase" ] && [ -f "$m/vmlinuz" ] && install -Dm644 "$m/vmlinuz" "/boot/vmlinuz-$(cat "$m/pkgbase")"
-    done
-    arch-chroot "$NEW" mkinitcpio -P >/dev/null || echo "Warning: rebuilding the start-up image failed; the snapshot may not start." >&2
-    umount "$NEW/boot"; umount "$NEW"; rmdir "$NEW"
+  WHEN="$(snapper_ --jsonout list 2>/dev/null | jq -r --argjson n "$N" '.root[]? | select(.number == $n) | .date' || true)"
+  # (started from a snapshot, snapper can't always read the configuration: the snapshot's info.xml has the date, in UTC)
+  [ -n "$WHEN" ] || WHEN="$(sed -n 's:.*<date>\(.*\)</date>.*:\1 UTC:p' "/.snapshots/$N/info.xml" 2>/dev/null | head -1)"
+  WHEN="$(pretty_date "$WHEN")"
+  # 1. the system you have now, as a snapshot first: restoring can be undone the same way
+  if [ "$(root_fs)" = btrfs ] && is_setup; then
+    BEFORE="$(create --kind rollback --important "Before restoring the system from snapshot $N")" \
+      || die "couldn't take a snapshot of the system as it is now, so nothing was changed."
+    echo "The system as it is now is snapshot $BEFORE (restore that one to undo this)."
+  else
+    echo "Started from a snapshot: the system as it is on disk is kept as @before-rollback-$STAMP."
   fi
-  echo "Restart to use it. The system you had is kept as @before-rollback-$STAMP; delete it when you no longer need it: sudo lumen-snapshots cleanup"
+  # 2. a writable copy of the snapshot becomes @ (the system you have now is kept, renamed, until "cleanup")
+  mv "$TOP/@" "$TOP/@before-rollback-$STAMP"
+  if ! btrfs subvolume snapshot "$SNAP" "$TOP/@" >/dev/null; then
+    mv "$TOP/@before-rollback-$STAMP" "$TOP/@"
+    die "copying snapshot $N failed, so nothing was changed."
+  fi
+  echo "Snapshot $N${WHEN:+ (from $WHEN)} is the system from the next start-up."
+  # 3. the start-up files of the restored system
+  NEW="$(mktemp -d /tmp/lumen-rollback.XXXXXX)"
+  mount -o subvol=@ "$DEV" "$NEW"
+  binds=()
+  for m in /boot /efi /boot/efi /.snapshots; do
+    if mountpoint -q "$m" && [ -d "$NEW$m" ]; then mount --bind "$m" "$NEW$m"; binds=("$NEW$m" "${binds[@]}"); fi
+  done
+  if boot_separate; then
+    # /boot isn't in the snapshot: put the snapshot's kernel there, with a start-up image to match
+    echo "Putting the snapshot's kernel in /boot…"
+    for m in "$NEW"/usr/lib/modules/*/; do
+      [ -f "$m/pkgbase" ] && [ -f "$m/vmlinuz" ] || continue
+      pb="$(cat "$m/pkgbase")"; kv="$(basename "$m")"
+      if [ -f "$STASH/$kv/initramfs.img" ]; then
+        install -m644 "$m/vmlinuz" "/boot/vmlinuz-$pb.new" && mv -f "/boot/vmlinuz-$pb.new" "/boot/vmlinuz-$pb"
+        install -m644 "$STASH/$kv/initramfs.img" "/boot/initramfs-$pb.img.new" && mv -f "/boot/initramfs-$pb.img.new" "/boot/initramfs-$pb.img"
+      else
+        install -m644 "$m/vmlinuz" "/boot/vmlinuz-$pb"
+        NEED_MKINITCPIO=1
+      fi
+    done
+    [ -n "${NEED_MKINITCPIO:-}" ] && { arch-chroot "$NEW" mkinitcpio -P >/dev/null || echo "Warning: rebuilding the start-up image failed; the restored system may not start." >&2; }
+  fi
+  # the start-up menu, as the restored system would write it (and without the counter: you chose this)
+  arch-chroot "$NEW" /bin/sh -c 'grub-mkconfig -o /boot/grub/grub.cfg' >/dev/null 2>&1 || echo "Warning: couldn't rewrite the start-up menu." >&2
+  for m in "${binds[@]}"; do umount "$m"; done
+  umount "$NEW"; rmdir "$NEW"
+  f="$(bootenv)" && [ -f "$f" ] && grub-editenv "$f" unset lumen_tries lumen_fallback || true
+  mkdir -p "$RUN"; echo "$N" >"$RUN/pending-rollback"; rm -f "$RUN/recovered-from-update"
+  echo "Restart to use it. The system you had is kept as @before-rollback-$STAMP until: sudo lumen-snapshots cleanup"
   ;;
 
 cleanup)
   need_root
   DEV="$(btrfs_dev /.snapshots /var/log /)" || die "can't find the Btrfs file system."
+  CUR="$(btrfs subvolume show / 2>/dev/null | sed -n 's/^[[:space:]]*Subvolume ID:[[:space:]]*//p')"
   mount_top "$DEV"
   n=0
   for d in "$TOP"/@before-rollback-*; do
     [ -d "$d" ] || continue
+    id="$(btrfs subvolume show "$d" 2>/dev/null | sed -n 's/^[[:space:]]*Subvolume ID:[[:space:]]*//p')"
+    [ -n "$CUR" ] && [ "$id" = "$CUR" ] && { echo "kept $(basename "$d") (it's the system running now; restart first)"; continue; }
     btrfs subvolume delete -R "$d" >/dev/null && { echo "deleted $(basename "$d")"; n=$((n + 1)); }
   done
   echo "$n old system(s) deleted."
   ;;
 
--h|--help|help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+boot-entries) need_root; boot_entries ;;
+grub-script) grub_script "${1:-}" ;;
+
+arm)   # [number]: count the next start-ups; three failures → "before the last update"
+  need_root
+  is_setup || exit 0
+  f="$(bootenv)" || { echo "No start-up counting here (no EFI or /boot partition GRUB can write to)."; exit 0; }
+  N="${1:-}"
+  boot_entries >/dev/null || true
+  grep -q 'lumen-before-update' "/boot/grub/$MENU_FILE" 2>/dev/null || { echo "No snapshot to go back to yet: start-ups aren't counted."; exit 0; }
+  env_set set lumen_tries=3 "lumen_fallback=${N:-update}"
+  echo "If the next start-ups fail three times, Lumen starts the system from before this update."
+  ;;
+boot-ok)   # this start-up reached the desktop (lumen-boot-ok.service, after boot-complete.target)
+  booted_snapshot >/dev/null && exit 0        # a snapshot (or the automatic recovery): leave the counter as it is
+  f="$(bootenv)" && [ -f "$f" ] || exit 0
+  [ -n "$(env_get lumen_tries)" ] || exit 0
+  grub-editenv "$f" unset lumen_tries lumen_fallback
+  echo "Start-up worked: no longer counting."
+  ;;
+boot-normal)   # after an automatic recovery: start the normal system again next time
+  need_root
+  f="$(bootenv)" && [ -f "$f" ] && grub-editenv "$f" unset lumen_tries lumen_fallback
+  rm -f "$RUN/recovered-from-update"
+  echo "The computer starts the normal system again from the next start-up."
+  ;;
+boot-check)   # (lumen-boot-check.service) did the login screen or the desktop come up, and stay up?
+  [ -n "$(env_get lumen_tries)" ] || exit 0    # nothing counted: nothing to decide
+  booted_snapshot >/dev/null && exit 0
+  systemctl is-enabled -q display-manager.service 2>/dev/null || exit 0
+  up() { systemctl is-active -q display-manager.service && { pgrep -u greeter >/dev/null 2>&1 || pgrep -f 'liquid-compositor|liquid-desktop|cage' >/dev/null 2>&1; }; }
+  for _ in $(seq 90); do up && break; sleep 1; done
+  up || { echo "The login screen didn't start."; exit 1; }
+  # still there a minute into the start-up (not crashing over and over)
+  while [ "$(cut -d. -f1 /proc/uptime)" -lt 60 ]; do sleep 2; done
+  sleep 5
+  up || { echo "The login screen stopped."; exit 1; }
+  echo "The login screen is up."
+  ;;
+boot-state)   # (lumen-boot-state.service, early) what this start-up is, for LiquidDesktop: /run/lumen/*
+  mkdir -p "$RUN"
+  if b="$(booted_snapshot)"; then
+    echo "$b" >"$RUN/snapshot-boot"
+    grep -qw 'lumen.recovered=1' /proc/cmdline && echo "$b" >"$RUN/recovered-from-update"
+  fi
+  exit 0
+  ;;
+
+pacman-pre) pacman_pre ;;
+pacman-post) pacman_post ;;
+
+-h|--help|help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' ;;
 *) die "unknown command $CMD (see --help)" ;;
 esac

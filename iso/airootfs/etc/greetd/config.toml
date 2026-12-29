@@ -4,12 +4,14 @@
 vt = 1
 
 [default_session]
-# software cursor: cage's hardware cursor is drawn upside down on some GPUs (virtio-gpu in VMs, among others);
+# --compositor: the login screen in LiquidDesktop's own compositor (liquid-compositor), which takes over the boot
+# screen's picture without a black frame; without liquid-compositor the greeter falls back to cage by itself.
+# Software cursor (cage's hardware cursor is drawn upside down on some GPUs, virtio-gpu among them) and
 # LiquidDesktop's default cursors (macOS-Tahoe), as in the desktop
-command = "env WLR_NO_HARDWARE_CURSORS=1 XCURSOR_THEME=macOS-Tahoe XCURSOR_SIZE=48 /usr/bin/liquid-desktop-greeter --cage"
+command = "env LIQUID_PLYMOUTH=1 LIBSEAT_BACKEND=logind WLR_NO_HARDWARE_CURSORS=1 XCURSOR_THEME=macOS-Tahoe XCURSOR_SIZE=48 /usr/bin/liquid-desktop-greeter --compositor"
 user = "greeter"
 
 [initial_session]
 # a Wayland session: LiquidDesktop's compositor draws straight on the screen (no X server)
-command = "env LIQUID_SKIP_LOGIN=1 /usr/local/bin/lumen-live-session"
+command = "env LIQUID_PLYMOUTH=1 LIBSEAT_BACKEND=logind LIQUID_SKIP_LOGIN=1 /usr/local/bin/lumen-live-session"
 user = "lumen"

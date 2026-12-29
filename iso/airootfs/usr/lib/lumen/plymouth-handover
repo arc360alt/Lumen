@@ -1,0 +1,23 @@
+#!/bin/sh
+# Lumen: the hand-over from the boot screen (Plymouth) to the login screen, without a blank screen in between.
+#   plymouth-handover deactivate    (greetd ExecStartPre) Plymouth lets go of the screen but leaves its picture on
+#                                   it, so the login screen's compositor can take the screen over as it is
+#   plymouth-handover quit-later    (lumen-plymouth-handover.service) end Plymouth, keeping the picture, once the
+#                                   login screen or desktop is up, if it hasn't done that itself
+command -v plymouth >/dev/null 2>&1 || exit 0
+plymouth --ping 2>/dev/null || exit 0
+case "${1:-}" in
+deactivate) plymouth deactivate ;;
+quit-later)
+  # wait for the login screen (the greeter user's processes) or a desktop (auto-login), then give it a few
+  # seconds to end Plymouth itself once it has drawn its first frame
+  i=0 seen=""
+  while [ $i -lt 20 ] && plymouth --ping 2>/dev/null; do
+    if [ -z "$seen" ] && { pgrep -u greeter >/dev/null 2>&1 || pgrep -f 'liquid-compositor|liquid-desktop' >/dev/null 2>&1; }; then seen=$i; fi
+    [ -n "$seen" ] && [ $((i - seen)) -ge 4 ] && break
+    sleep 1; i=$((i + 1))
+  done
+  plymouth --ping 2>/dev/null && plymouth quit --retain-splash
+  ;;
+esac
+exit 0

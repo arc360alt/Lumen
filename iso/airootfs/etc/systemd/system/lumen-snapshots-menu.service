@@ -1,0 +1,16 @@
+# Lumen: the start-up menu's snapshot entries (/boot/grub/lumen-snapshots.cfg); also once at every start-up, after
+# a rollback or an automatic clean-up
+[Unit]
+Description=Update the start-up menu's snapshot entries
+ConditionPathIsMountPoint=/.snapshots
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# snapper writes a snapshot in a few steps: let it finish
+ExecStartPre=/usr/bin/sleep 3
+ExecStart=/usr/bin/lumen-snapshots boot-entries
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

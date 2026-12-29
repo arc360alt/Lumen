@@ -16,9 +16,9 @@
 #           laptop: bool},
 #   gaming: bool (Steam, GameMode, MangoHud, 32-bit drivers: lumen-gaming; needs the internet)
 #
-# Btrfs installs get snapshots (lumen-snapshots: snapper, snap-pac, grub-btrfs). With Btrfs, UEFI and no
-# encryption, the EFI partition is mounted at /efi, so the kernel lives in /boot on Btrfs and every snapshot has
-# the kernel that goes with it.
+# Btrfs installs get snapshots (lumen-snapshots: snapper, Lumen's pacman hooks and start-up menu entries,
+# docs/snapshots.md). With Btrfs, UEFI and no encryption, the EFI partition is mounted at /efi, so the kernel lives in
+# /boot on Btrfs and every snapshot has the kernel that goes with it.
 #
 # Output for the UI: ordinary log lines, plus  @@PROGRESS <pct> <text>,  @@STEP <id>,  @@ERROR <text>,  @@DONE
 set -Eeuo pipefail
@@ -212,21 +212,23 @@ fi
 progress 10 "Mounting…"
 run mkdir -p "$T"
 if [ "$FS" = btrfs ]; then
-  # the usual Arch layout: subvolumes for the system, homes, logs, the package cache, snapshots (lumen-snapshots)
-  # and the hibernation swap file (lumen-hibernation); only @ is ever snapshotted or rolled back
-  SUBVOLS=(@ @home @log @pkg @snapshots)
-  [ "$HIBERNATE" = true ] && SUBVOLS+=(@swap)
+  # Lumen's layout (docs/snapshots.md): only @ (the system) is ever snapshotted or rolled back. Homes (Time Machine
+  # backs them up on its own), logs, caches, temporary files, Flatpak apps and the swap file (lumen-hibernation) are
+  # subvolumes of their own, so going back to before an update keeps them as they are; snapshots live in @snapshots.
+  SUBVOLS=(@ @home @log @cache @tmp @var_lib_flatpak @swap @snapshots)
   run mount "$FS_DEV" "$T"
   for sv in "${SUBVOLS[@]}"; do run btrfs subvolume create "$T/$sv"; done
   run umount "$T"
   BOPT=noatime,compress=zstd:1
   run mount -o "subvol=@,$BOPT" "$FS_DEV" "$T"
-  run mkdir -p "$T/home" "$T/var/log" "$T/var/cache/pacman/pkg" "$T/.snapshots"
+  run mkdir -p "$T/home" "$T/var/log" "$T/var/cache" "$T/var/tmp" "$T/var/lib/flatpak" "$T/swap" "$T/.snapshots"
   [ -z "$HOME_PART" ] && run mount -o "subvol=@home,$BOPT" "$FS_DEV" "$T/home"
   run mount -o "subvol=@log,$BOPT" "$FS_DEV" "$T/var/log"
-  run mount -o "subvol=@pkg,$BOPT" "$FS_DEV" "$T/var/cache/pacman/pkg"
+  run mount -o "subvol=@cache,$BOPT" "$FS_DEV" "$T/var/cache"
+  run mount -o "subvol=@tmp,$BOPT,nodev,nosuid" "$FS_DEV" "$T/var/tmp"
+  run mount -o "subvol=@var_lib_flatpak,$BOPT" "$FS_DEV" "$T/var/lib/flatpak"
+  run mount -o "subvol=@swap,noatime" "$FS_DEV" "$T/swap"
   run mount -o "subvol=@snapshots,$BOPT" "$FS_DEV" "$T/.snapshots"
-  if [ "$HIBERNATE" = true ]; then run mkdir -p "$T/swap"; run mount -o "subvol=@swap,noatime" "$FS_DEV" "$T/swap"; fi
 else
   run mount "$FS_DEV" "$T"
 fi
@@ -390,22 +392,25 @@ inchroot "runuser -u $USERNAME -- env HOME=/home/$USERNAME LANG=$LOCALE xdg-user
 step login
 progress 81 "Setting up the LiquidDesktop login screen…"
 # exactly what LiquidDesktop's Settings › Lock Screen › Login Screen does (main/sddm.js, useWebGreeter):
-# greetd runs LiquidDesktop's own web login screen in cage, as the "greeter" user
+# greetd runs LiquidDesktop's own web login screen in liquid-compositor (--compositor; it falls back to cage by
+# itself when liquid-compositor is missing), as the "greeter" user
 {
   echo '# Written by the Lumen installer: the LiquidDesktop login screen (same as Settings › Lock Screen › Login Screen).'
   echo '[terminal]'
   echo 'vt = 1'
   echo
   echo '[default_session]'
-  # software cursor: cage's hardware cursor is drawn upside down on some GPUs (virtio-gpu in VMs, among others)
-  echo 'command = "env WLR_NO_HARDWARE_CURSORS=1 XCURSOR_THEME=macOS-Tahoe XCURSOR_SIZE=48 /usr/bin/liquid-desktop-greeter --cage"'
+  # software cursor, for the cage fallback: cage's hardware cursor is drawn upside down on some GPUs (virtio-gpu)
+  # LIQUID_PLYMOUTH=1: the login screen ends the boot screen once it has drawn; LIBSEAT_BACKEND=logind: no "seatd
+  # failed" lines on the screen (Lumen has no seatd) (docs/boot.md)
+  echo 'command = "env LIQUID_PLYMOUTH=1 LIBSEAT_BACKEND=logind WLR_NO_HARDWARE_CURSORS=1 XCURSOR_THEME=macOS-Tahoe XCURSOR_SIZE=48 /usr/bin/liquid-desktop-greeter --compositor"'
   echo 'user = "greeter"'
   if [ "$AUTOLOGIN" = true ]; then
     # log straight in at startup (only the first time; logging out shows the login screen): LiquidDesktop's
     # Wayland session, through /usr/lib/lumen/liquid-desktop-autologin
     echo
     echo '[initial_session]'
-    echo 'command = "env LIQUID_SKIP_LOGIN=1 /usr/lib/lumen/liquid-desktop-autologin"'
+    echo 'command = "env LIQUID_PLYMOUTH=1 LIBSEAT_BACKEND=logind LIQUID_SKIP_LOGIN=1 /usr/lib/lumen/liquid-desktop-autologin"'
     echo "user = \"$USERNAME\""
   fi
 } | put /etc/greetd/config.toml
@@ -416,7 +421,12 @@ mkdir -p /var/lib/AccountsService/icons && chmod a+rx /var/lib/AccountsService /
 progress 83 "Turning on system services…"
 inchroot "systemctl disable sshd.service iwd.service systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service >/dev/null 2>&1 || true
 systemctl enable greetd.service NetworkManager.service bluetooth.service systemd-timesyncd.service systemd-resolved.service >/dev/null
-systemctl set-default graphical.target >/dev/null"
+systemctl set-default graphical.target >/dev/null
+# no text console on greetd's tty1 between the boot screen and the login screen (docs/boot.md)
+systemctl disable getty@tty1.service >/dev/null 2>&1 || true
+# updates: looked for in the background, an interrupted one finished at the next start-up (docs/updates.md);
+# which snapshot a start-up runs from (docs/snapshots.md)
+systemctl enable lumen-update-refresh.timer lumen-update-resume.service lumen-boot-state.service >/dev/null"
 # power modes, printing, network printers, SSD TRIM, cache cleanup, mirrors, systemd-oomd, laptop extras
 inchroot "/usr/lib/lumen/enable-services"
 if [ "$SWAP" = zram ]; then
@@ -505,8 +515,8 @@ put /etc/mkinitcpio.conf.d/10-lumen.conf <<EOF
 # Written by the Lumen installer: the Lumen boot screen$( [ "$ENCRYPT" = true ] && echo ", and unlocking the encrypted disk" )
 HOOKS=(base systemd plymouth autodetect microcode modconf kms keyboard sd-vconsole block$CRYPT_HOOK filesystems fsck)
 EOF
-# Btrfs: snapshots (snapper + snap-pac + grub-btrfs, and the initramfs hook for starting them; written before
-# mkinitcpio and grub-mkconfig below, which pick them up)
+# Btrfs: snapshots (snapper, Lumen's pacman hooks and start-up menu entries, the initramfs hook for starting them;
+# written before mkinitcpio and grub-mkconfig below, which pick them up)
 [ "$FS" = btrfs ] && inchroot "lumen-snapshots setup --no-rebuild"
 if [ "$ENCRYPT" = true ]; then
   LUKS_UUID="$( ((DRY)) && echo 0000-dry-run || blkid -s UUID -o value "$ROOT_DEV")"
@@ -515,10 +525,15 @@ fi
 inchroot "mkinitcpio -P"
 
 progress 93 "Installing the boot loader…"
+# a quiet start-up: the boot screen from the firmware's logo to the login screen, no text in between (docs/boot.md)
+BOOT_QUIET="quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0 systemd.show_status=auto"
 inchroot "sed -i -e 's/^#\?GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR=\"Lumen\"/' \
-  -e 's/^#\?GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT=\"loglevel=3 quiet splash\"/' \
+  -e 's/^#\?GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT=\"$BOOT_QUIET\"/' \
   -e 's|^#\?GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"$CMDLINE_EXTRA\"|' /etc/default/grub
-$( [ "$MODE" = manual ] && echo "sed -i 's/^#\?GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' /etc/default/grub; grep -q '^GRUB_DISABLE_OS_PROBER' /etc/default/grub || echo GRUB_DISABLE_OS_PROBER=false >> /etc/default/grub" )"
+$( [ "$MODE" = manual ] && echo "sed -i 's/^#\?GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' /etc/default/grub; grep -q '^GRUB_DISABLE_OS_PROBER' /etc/default/grub || echo GRUB_DISABLE_OS_PROBER=false >> /etc/default/grub" )
+$( [ "$MODE" = manual ] || echo "sed -i -e 's/^#\?GRUB_TIMEOUT=.*/GRUB_TIMEOUT=3/' -e 's/^#\?GRUB_TIMEOUT_STYLE=.*/GRUB_TIMEOUT_STYLE=hidden/' /etc/default/grub" )"
+# (only Lumen on the disk: the menu is hidden, Esc shows it for 3 s; it also comes up by itself after a start-up
+# that failed after an update. Next to another system it stays visible.)
 # hibernation: a swap file as big as the memory, and resume= / resume_offset= on the kernel command line
 if [ "$HIBERNATE" = true ]; then
   progress 94 "Making room for hibernation…"
@@ -546,7 +561,7 @@ fi
 # the first snapshot: Lumen exactly as installed (before grub-mkconfig, so the start-up menu lists it)
 # the font cache, rebuilt in full (an ISO-built cache can miss fonts: update/migrations/0009-font-cache.sh)
 inchroot "fc-cache -f -s" || true
-[ "$FS" = btrfs ] && inchroot "snapper --no-dbus -c root create --cleanup-algorithm number --userdata important=yes -d 'Lumen installed'"
+[ "$FS" = btrfs ] && inchroot "snapper --no-dbus -c root create --cleanup-algorithm number --userdata important=yes,lumen=installed -d 'Lumen installed'"
 inchroot "grub-mkconfig -o /boot/grub/grub.cfg"
 
 progress 98 "Finishing up…"

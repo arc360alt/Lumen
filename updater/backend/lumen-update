@@ -1,12 +1,23 @@
 #!/usr/bin/env bash
-# lumen-update — keeps a Lumen computer in step with the Lumen git repository (the engine behind Software Update).
+# lumen-update — updates for a Lumen computer: system packages, LiquidDesktop, Flatpak apps, firmware, and Lumen's
+# own system files (from the Lumen git repository).
 #
-#   lumen-update check                 what an update would change (JSON; no root needed)
+#   lumen-update                       what's new, in words, and install it if you say yes (a terminal)
+#   lumen-update check --json          every update, as JSON (no root; cached, --refresh to look again now)
+#   lumen-update apply --json-progress [--ids a,b,…]
+#                                      install them (all, or the ids "check --json" gave), progress as JSON lines;
+#                                      run as yourself it asks for an administrator's password (polkit)
+#   lumen-update refresh               (lumen-update-refresh.timer, root) look for updates in the background
+#   lumen-update resume                (lumen-update-resume.service, root) finish an update a power cut stopped
+#   lumen-update status | history
+#   The JSON is a contract (LiquidDesktop reads it): docs/updates.md.
+#
+# Lumen's system files, the way Software Update (the Lumen Updater app) uses them:
+#   lumen-update check                 what an update of Lumen's files would change (JSON; no root needed)
 #   sudo lumen-update apply            update: system files, new packages, one-time steps
 #        --upgrade                     also update every package (pacman -Syu)
 #        --flatpak                     also update Flatpak apps
 #        --commit <hash>               update to exactly this commit (what "check" showed)
-#   lumen-update status | history
 #   lumen-update manifest <dir>        (used by build.sh) the hashes of a staged root
 #
 # How it decides, per file (three-way, like pacman's .pacnew):
@@ -15,7 +26,8 @@
 #   base == new    → kept (you changed it, the update didn't)
 #   otherwise      → yours is kept; the new version is saved next to it as <file>.lumennew
 # Files in update/exclude.list and everything in /home are never touched. Replaced files are backed up first
-# (/var/lib/lumen-update/backups), and on Btrfs a snapshot of the whole system is taken (lumen-snapshots).
+# (/var/lib/lumen-update/backups), and on Btrfs a snapshot of the whole system is taken first (lumen-snapshots):
+# updating stops before changing anything when that fails.
 # Output for the app: log lines plus @@PROGRESS <pct> <text>, @@ERROR, @@DONE.
 #
 # Trust: /etc/lumen/update.conf sets CHANNEL (branch: BRANCH's newest commit, release: the newest v* tag) and
@@ -26,10 +38,13 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8
 
+SELF="$(readlink -f "$0")"
+ARGV=("$@")
 CMD="" ROOT=/ DRY=0 REPO="" BRANCH="" CHANNEL="" COMMIT="" UPGRADE=0 FLATPAK=0 ARG=""
+JSON=0 JSONP=0 IDS="" IDS_GIVEN=0 REFRESH=0 FORCE=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    check|apply|status|history) CMD=$1 ;;
+    check|apply|status|history|refresh|resume) CMD=$1 ;;
     manifest) CMD=manifest; ARG="${2:?manifest needs a folder}"; shift ;;
     --root) ROOT="${2:?}"; shift ;;
     --repo) REPO="${2:?}"; shift ;;
@@ -40,20 +55,31 @@ while [ $# -gt 0 ]; do
     --upgrade) UPGRADE=1 ;;
     --flatpak) FLATPAK=1 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --json) JSON=1 ;;
+    --json-progress) JSONP=1 ;;
+    --ids) IDS="${2?}"; IDS_GIVEN=1; shift ;;
+    --ids=*) IDS="${1#--ids=}"; IDS_GIVEN=1 ;;
+    --refresh) REFRESH=1 ;;
+    --force) FORCE=1 ;;
+    -h|--help) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "lumen-update: unknown option $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
 done
-[ -n "$CMD" ] || CMD=status
+# no command: the words version in a terminal, the status otherwise
+if [ -z "$CMD" ]; then if [ -t 0 ] && [ -t 1 ]; then CMD=interactive; else CMD=status; fi; fi
+# apply with --ids or --json-progress: everything (packages, apps, firmware, Lumen's files); without: the app's
+NEW_APPLY=0; [ "$CMD" = apply ] && { ((JSONP)) || ((IDS_GIVEN)); } && NEW_APPLY=1
 
 R="${ROOT%/}"                       # "" for the real system
 STATE="$R/var/lib/lumen-update"
+LOCKDIR=/run/lumen-update
 progress() { echo "@@PROGRESS $1 $2"; }
 log() { echo "$*"; }
 die() { echo "@@ERROR $*"; exit 1; }
 trap 'echo "@@ERROR “$BASH_COMMAND” failed (line $LINENO)."' ERR
 run() { echo "+ $*"; ((DRY)) || "$@"; }
+is_root() { [ "$(id -u)" = 0 ]; }
 
 # where updates come from: /etc/lumen/update.conf (REPO=, BRANCH=, CHANNEL=, VERIFY=), unless given
 conf() { [ -f "$R/etc/lumen/update.conf" ] && sed -n "s/^$1=//p" "$R/etc/lumen/update.conf" | tail -1 | tr -d '"' || true; }
@@ -64,7 +90,16 @@ VERIFY="$(conf VERIFY)";               VERIFY="${VERIFY:-auto}"
 case "$CHANNEL" in branch|release) ;; *) die "Unknown CHANNEL=$CHANNEL in /etc/lumen/update.conf (branch or release)." ;; esac
 case "$VERIFY" in auto|required|off) ;; *) die "Unknown VERIFY=$VERIFY in /etc/lumen/update.conf (auto, required or off)." ;; esac
 KEYS_DIR="$R/usr/share/lumen/keys"
-if [ "$(id -u)" = 0 ] && ! ((DRY)); then CACHE=/var/cache/lumen-update; else CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/lumen-update"; fi
+SYS_CACHE=/var/cache/lumen-update
+if is_root && ! ((DRY)); then CACHE="$SYS_CACHE"; else CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/lumen-update"; fi
+
+# one update at a time (also against Software Update and the start-up's "resume")
+take_lock() {
+  ((DRY)) && return 0
+  mkdir -p "$LOCKDIR"
+  exec 9>"$LOCKDIR/lock"
+  flock -n 9 || die "Another update is running. Try again when it has finished."
+}
 
 # ------------------------------------------------------------------ hashes
 # "F<mode>:<sha256>" for a file, "L:<target>" for a link, "-" when missing
@@ -114,11 +149,9 @@ if [ "$CMD" = history ]; then
   exit 0
 fi
 
-command -v git >/dev/null || die "git isn't installed (sudo pacman -S git)."
-command -v jq >/dev/null || die "jq isn't installed (sudo pacman -S jq)."
-
 # ------------------------------------------------------------------ the repository
 fetch() {
+  command -v git >/dev/null || die "git isn't installed (sudo pacman -S git)."
   mkdir -p "$CACHE"
   local G="$CACHE/repo"
   if [ -d "$G/.git" ] && [ "$(git -C "$G" remote get-url origin 2>/dev/null)" = "$REPO" ]; then
@@ -250,16 +283,18 @@ plan() {
 
 # changes that need more than copying a file
 needs() {   # <regex> → true if any added/updated/removed path matches
-  cat "$PLAN/added" "$PLAN/updated" "$PLAN/removed" | grep -qE "$1"
+  grep -qE "$1" "$PLAN/added" "$PLAN/updated" "$PLAN/removed"
 }
+RESTART_RE='^(etc/mkinitcpio|etc/plymouth/|usr/share/plymouth/|etc/modprobe\.d/|usr/lib/modprobe\.d/|etc/default/grub)'
 
-# ------------------------------------------------------------------ check
-if [ "$CMD" = check ]; then
+# ------------------------------------------------------------------ check (the app's: Lumen's files)
+if [ "$CMD" = check ] && ! ((JSON)); then
+  command -v jq >/dev/null || die "jq isn't installed (sudo pacman -S jq)."
   fetch
   plan
   arr() { jq -R . "$1" | jq -s .; }
   REBOOT=false
-  needs '^(etc/mkinitcpio|etc/plymouth/|usr/share/plymouth/|etc/modprobe\.d/|usr/lib/modprobe\.d/|etc/default/grub)' && REBOOT=true
+  needs "$RESTART_RE" && REBOOT=true
   jq -n \
     --arg repo "$REPO" --arg branch "$BRANCH" --arg current "$BASE_COMMIT" --arg latest "$TARGET" --argjson baseKnown "$BASE_KNOWN" \
     --arg channel "$CHANNEL" --arg tag "$TAG" --arg signature "$SIGNATURE" --arg signer "$SIGNER" \
@@ -277,124 +312,574 @@ if [ "$CMD" = check ]; then
   exit 0
 fi
 
-# ------------------------------------------------------------------ apply
-[ "$CMD" = apply ] || exit 0
-((DRY)) || [ -n "$R" ] || [ "$(id -u)" = 0 ] || die "Updating needs root: sudo lumen-update apply"
-if ! ((DRY)); then
-  mkdir -p "$STATE"
-  exec 9>"$STATE/lock"
-  flock -n 9 || die "Another update is running."
-fi
-log "Lumen update — $(date)   repository: $REPO ($BRANCH)   dry run: $DRY"
-progress 3 "Downloading the update…"
-fetch
-log "From ${BASE_COMMIT:0:7} to ${TARGET:0:7}${TAG:+ ($TAG)}$([ "$SIGNATURE" = verified ] && echo " — signed by $SIGNER")"
+# ------------------------------------------------------------------ installing Lumen's files (both apply modes)
+# after fetch: new packages from Lumen's list, the system files, the one-time steps, and what they need afterwards
+lumen_files_apply() {
+  plan
 
-# a snapshot of the whole system first (Btrfs): one step back if anything below goes wrong
-SNAP=""
-if [ -z "$R" ] && [ -x /usr/bin/lumen-snapshots ] && /usr/bin/lumen-snapshots status >/dev/null 2>&1 && [ -f /etc/snapper/configs/root ]; then
-  progress 5 "Taking a snapshot…"
-  if ((DRY)); then echo "+ lumen-snapshots create"
-  elif SNAP="$(/usr/bin/lumen-snapshots create "Before Lumen update ${TARGET:0:7}" 2>/dev/null)" && [ -n "$SNAP" ]; then
-    log "Snapshot $SNAP taken. To undo this update: sudo lumen-snapshots rollback $SNAP (or pick it in the start-up menu, Lumen snapshots)."
-    die() { echo "@@ERROR $* (Your system from before the update is snapshot $SNAP: sudo lumen-snapshots rollback $SNAP)"; exit 1; }
-  else log "Couldn't take a snapshot (continuing)."; SNAP=""; fi
-fi
-
-if [ -z "$R" ] && ((UPGRADE)); then
-  progress 8 "Updating all system packages…"
-  run pacman -Syu --noconfirm
-fi
-progress 30 "Looking at what changed…"
-plan
-
-# new packages first, so the files below (which may be their settings) go on top of them
-if [ -s "$PLAN/packages" ]; then
-  if [ -n "$R" ]; then log "Skipping packages for a system in a folder: $(tr '\n' ' ' <"$PLAN/packages")"
-  else
-    progress 35 "Installing new packages…"
-    mapfile -t NEWPKGS <"$PLAN/packages"
-    ((UPGRADE)) || run pacman -Sy --noconfirm
-    run pacman -S --needed --noconfirm "${NEWPKGS[@]}" || die "Couldn't install: ${NEWPKGS[*]}"
-    plan   # package defaults are on disk now: look again
-  fi
-fi
-
-progress 50 "Updating system files…"
-BACKUP="$STATE/backups/$(date +%Y-%m-%d_%H%M%S)"
-backup() { ((DRY)) && return 0; [ -e "$R/$1" ] || [ -L "$R/$1" ] || return 0; mkdir -p "$BACKUP/$(dirname "$1")"; cp -a "$R/$1" "$BACKUP/$1"; }
-# atomic: write next to it, then rename (a running program — even this script — keeps the old copy)
-put() {   # <staged path> <destination>
-  ((DRY)) && { echo "+ install $2"; return 0; }
-  mkdir -p "$(dirname "$2")"
-  local tmp; tmp="$(dirname "$2")/.lumen-update.$$.$(basename "$2")"
-  rm -rf "$tmp"; cp -a "$1" "$tmp"; chown -h 0:0 "$tmp" 2>/dev/null || true
-  mv -fT "$tmp" "$2"
-}
-n=0
-while read -r f; do [ -n "$f" ] || continue; backup "$f"; put "$STAGE/$f" "$R/$f"; log "updated   /$f"; n=$((n + 1)); done <"$PLAN/updated"
-while read -r f; do [ -n "$f" ] || continue; put "$STAGE/$f" "$R/$f"; log "added     /$f"; n=$((n + 1)); done <"$PLAN/added"
-while read -r f; do [ -n "$f" ] || continue
-  if [ -d "$R/$f" ] && [ ! -L "$R/$f" ]; then log "skipped   /$f (a folder is in the way)"; continue; fi
-  put "$STAGE/$f" "$R/$f.lumennew"; log "kept yours /$f — the new version is /$f.lumennew"; done <"$PLAN/conflicts"
-while read -r f; do [ -n "$f" ] || continue; backup "$f"; ((DRY)) || rm -f "$R/$f"; log "removed   /$f"; n=$((n + 1)); done <"$PLAN/removed"
-log "$n system files changed."
-
-if [ -z "$R" ] && ((FLATPAK)) && command -v flatpak >/dev/null; then
-  progress 65 "Updating Flatpak apps…"
-  run flatpak update -y --noninteractive || log "Flatpak update failed (continuing)."
-fi
-
-if [ -s "$PLAN/migrations" ]; then
-  progress 75 "Running one-time update steps…"
-  while read -r m; do
-    [ -n "$m" ] || continue
-    log "step      $m"
-    if ((DRY)); then echo "+ bash update/migrations/$m"; continue; fi
-    if [ -z "$R" ]; then
-      # exit status 75 (EX_TEMPFAIL): "not yet" (something it needs isn't there yet): not an error, and the step runs
-      # again with the next update instead of being recorded as done
-      rc=0; LUMEN_REPO_DIR="$REPO_DIR" bash "$REPO_DIR/update/migrations/$m" </dev/null || rc=$?
-      if [ "$rc" = 75 ]; then log "step      $m: not yet (again with the next update)"; continue; fi
-      [ "$rc" = 0 ] || die "The update step $m failed. Nothing else was changed; try again later."
-    else log "(not run for a system in a folder)"; fi
-    echo "$m" >>"$STATE/migrations.done"
-  done <"$PLAN/migrations"
-fi
-
-progress 88 "Finishing…"
-if [ -z "$R" ]; then
-  # Lumen's package repository ([lumen]): on once it's published and signed, off when it's not
-  if [ -x /usr/bin/lumen-repo ]; then
-    had_repo=0; [ -f /etc/pacman.d/lumen.d/lumen.conf ] && had_repo=1
-    if ((DRY)); then echo "+ lumen-repo sync"; else /usr/bin/lumen-repo sync || log "Lumen's package repository: couldn't turn it on (continuing)."; fi
-    if ! ((had_repo)) && [ -f /etc/pacman.d/lumen.d/lumen.conf ] && ((UPGRADE)); then
-      progress 89 "Updating LiquidDesktop from Lumen's package repository…"
-      run pacman -Syu --noconfirm || log "Updating from Lumen's package repository failed (continuing)."
+  # new packages first, so the files below (which may be their settings) go on top of them
+  if [ -s "$PLAN/packages" ]; then
+    if [ -n "$R" ]; then log "Skipping packages for a system in a folder: $(tr '\n' ' ' <"$PLAN/packages")"
+    else
+      progress "${P_PKGS:-35}" "Installing new packages…"
+      mapfile -t NEWPKGS <"$PLAN/packages"
+      ((UPGRADE)) || run pacman -Sy --noconfirm
+      run pacman -S --needed --noconfirm "${NEWPKGS[@]}" || die "Couldn't install: ${NEWPKGS[*]}"
+      plan   # package defaults are on disk now: look again
     fi
   fi
-  needs '^etc/systemd/|^usr/lib/systemd/' && run systemctl daemon-reload
-  if needs '^(etc/mkinitcpio|etc/plymouth/|usr/share/plymouth/|etc/modprobe\.d/)'; then
-    progress 90 "Rebuilding the start-up image…"
-    run mkinitcpio -P
-    echo "@@RESTART"
+
+  progress "${P_FILES:-50}" "Updating system files…"
+  BACKUP="$STATE/backups/$(date +%Y-%m-%d_%H%M%S)"
+  backup() { ((DRY)) && return 0; [ -e "$R/$1" ] || [ -L "$R/$1" ] || return 0; mkdir -p "$BACKUP/$(dirname "$1")"; cp -a "$R/$1" "$BACKUP/$1"; }
+  # atomic: write next to it, then rename (a running program — even this script — keeps the old copy)
+  put() {   # <staged path> <destination>
+    ((DRY)) && { echo "+ install $2"; return 0; }
+    mkdir -p "$(dirname "$2")"
+    local tmp; tmp="$(dirname "$2")/.lumen-update.$$.$(basename "$2")"
+    rm -rf "$tmp"; cp -a "$1" "$tmp"; chown -h 0:0 "$tmp" 2>/dev/null || true
+    mv -fT "$tmp" "$2"
+  }
+  local n=0 f m rc
+  while read -r f; do [ -n "$f" ] || continue; backup "$f"; put "$STAGE/$f" "$R/$f"; log "updated   /$f"; n=$((n + 1)); done <"$PLAN/updated"
+  while read -r f; do [ -n "$f" ] || continue; put "$STAGE/$f" "$R/$f"; log "added     /$f"; n=$((n + 1)); done <"$PLAN/added"
+  while read -r f; do [ -n "$f" ] || continue
+    if [ -d "$R/$f" ] && [ ! -L "$R/$f" ]; then log "skipped   /$f (a folder is in the way)"; continue; fi
+    put "$STAGE/$f" "$R/$f.lumennew"; log "kept yours /$f — the new version is /$f.lumennew"; done <"$PLAN/conflicts"
+  while read -r f; do [ -n "$f" ] || continue; backup "$f"; ((DRY)) || rm -f "$R/$f"; log "removed   /$f"; n=$((n + 1)); done <"$PLAN/removed"
+  log "$n system files changed."
+
+  if [ -z "$R" ] && ((FLATPAK)) && command -v flatpak >/dev/null; then
+    progress 65 "Updating Flatpak apps…"
+    run flatpak update -y --noninteractive || log "Flatpak update failed (continuing)."
   fi
-  needs '^etc/default/grub' && run grub-mkconfig -o /boot/grub/grub.cfg
+
+  if [ -s "$PLAN/migrations" ]; then
+    progress "${P_STEPS:-75}" "Running one-time update steps…"
+    while read -r m; do
+      [ -n "$m" ] || continue
+      log "step      $m"
+      if ((DRY)); then echo "+ bash update/migrations/$m"; continue; fi
+      if [ -z "$R" ]; then
+        # exit status 75 (EX_TEMPFAIL): "not yet" (something it needs isn't there yet): not an error, and the step runs
+        # again with the next update instead of being recorded as done
+        rc=0; LUMEN_REPO_DIR="$REPO_DIR" bash "$REPO_DIR/update/migrations/$m" </dev/null || rc=$?
+        if [ "$rc" = 75 ]; then log "step      $m: not yet (again with the next update)"; continue; fi
+        [ "$rc" = 0 ] || die "The update step $m failed. Nothing else was changed; try again later."
+      else log "(not run for a system in a folder)"; fi
+      echo "$m" >>"$STATE/migrations.done"
+    done <"$PLAN/migrations"
+  fi
+
+  progress "${P_FINISH:-88}" "Finishing…"
+  if [ -z "$R" ]; then
+    # Lumen's package repository ([lumen]): on once it's published and signed, off when it's not
+    if [ -x /usr/bin/lumen-repo ]; then
+      local had_repo=0; [ -f /etc/pacman.d/lumen.d/lumen.conf ] && had_repo=1
+      if ((DRY)); then echo "+ lumen-repo sync"; else /usr/bin/lumen-repo sync || log "Lumen's package repository: couldn't turn it on (continuing)."; fi
+      if ! ((had_repo)) && [ -f /etc/pacman.d/lumen.d/lumen.conf ] && ((UPGRADE)); then
+        progress "${P_FINISH:-88}" "Updating LiquidDesktop from Lumen's package repository…"
+        run pacman -Syu --noconfirm || log "Updating from Lumen's package repository failed (continuing)."
+      fi
+    fi
+    needs '^etc/systemd/|^usr/lib/systemd/' && run systemctl daemon-reload
+    if needs '^(etc/mkinitcpio|etc/plymouth/|usr/share/plymouth/|etc/modprobe\.d/)'; then
+      progress "${P_FINISH:-90}" "Rebuilding the start-up image…"
+      run mkinitcpio -P
+      ((NEW_APPLY)) || echo "@@RESTART"
+      REBOOT_NEEDED=1
+    fi
+    needs '^etc/default/grub|^etc/grub\.d/' && run grub-mkconfig -o /boot/grub/grub.cfg
+  fi
+
+  # remember what this computer has now
+  if ! ((DRY)); then
+    # Software Update's own scripts must stay executable (ISOs from 2026-11-14 shipped them as 644)
+    chmod 755 "$R/usr/lib/lumen-update/backend/lumen-update" "$R/usr/lib/lumen-update/session/lumen-updater" 2>/dev/null || true
+    cp "$PLAN/manifest" "$STATE/manifest"
+    cp "$REPO_DIR/iso/packages.x86_64" "$STATE/packages"
+    echo "$TARGET" >"$STATE/commit"
+    date '+%Y-%m-%d %H:%M' >"$STATE/updated"
+    printf '%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "${BASE_COMMIT:0:7}" "${TARGET:0:7}" \
+      "$(git -C "$REPO_DIR" log -1 --format=%s "$TARGET")" >>"$STATE/history"
+    # keep the five newest backups
+    ls -1d "$STATE"/backups/*/ 2>/dev/null | sort | head -n -5 | xargs -r rm -rf
+  fi
+  rm -rf "$PLAN"
+}
+
+# ------------------------------------------------------------------ apply (the app's)
+if [ "$CMD" = apply ] && ! ((NEW_APPLY)); then
+  command -v jq >/dev/null || die "jq isn't installed (sudo pacman -S jq)."
+  ((DRY)) || [ -n "$R" ] || is_root || die "Updating needs root: sudo lumen-update apply"
+  if ! ((DRY)); then mkdir -p "$STATE"; take_lock; fi
+  log "Lumen update — $(date)   repository: $REPO ($BRANCH)   dry run: $DRY"
+  progress 3 "Downloading the update…"
+  fetch
+  log "From ${BASE_COMMIT:0:7} to ${TARGET:0:7}${TAG:+ ($TAG)}$([ "$SIGNATURE" = verified ] && echo " — signed by $SIGNER")"
+
+  # a snapshot of the whole system first (Btrfs): one step back if anything below goes wrong
+  SNAP=""
+  if [ -z "$R" ] && [ -x /usr/bin/lumen-snapshots ] && /usr/bin/lumen-snapshots status >/dev/null 2>&1 && [ -f /etc/snapper/configs/root ]; then
+    progress 5 "Taking a snapshot…"
+    if ((DRY)); then echo "+ lumen-snapshots create --pre"
+    elif SNAP="$(/usr/bin/lumen-snapshots create --pre --kind update --important "Before updating Lumen" 2>/dev/null)" && [ -n "$SNAP" ]; then
+      log "Snapshot $SNAP taken. To undo this update: sudo lumen-snapshots rollback $SNAP (or pick it in the start-up menu, Lumen snapshots)."
+      /usr/bin/lumen-snapshots arm "$SNAP" >/dev/null 2>&1 || true
+      die() { echo "@@ERROR $* (Your system from before the update is snapshot $SNAP: sudo lumen-snapshots rollback $SNAP)"; exit 1; }
+    else die "Couldn't take a snapshot of the system first, so nothing was changed. (Is the disk full?)"; fi
+  fi
+  export LUMEN_SNAPSHOT_SKIP=1     # one pair for the whole update, not one per pacman run
+
+  if [ -z "$R" ] && ((UPGRADE)); then
+    progress 8 "Updating all system packages…"
+    run pacman -Syu --noconfirm
+  fi
+  progress 30 "Looking at what changed…"
+  lumen_files_apply
+  if [ -n "$SNAP" ]; then /usr/bin/lumen-snapshots create --post "$SNAP" --kind update "After updating Lumen" >/dev/null 2>&1 || true; fi
+  ((DRY)) || { touch "$STATE/applied"; rm -f "$SYS_CACHE/updates.json"; }
+  progress 100 "Lumen is up to date."
+  echo "@@DONE"
+  exit 0
 fi
 
-# remember what this computer has now
-if ! ((DRY)); then
-  # Software Update's own scripts must stay executable (ISOs from 2026-11-14 shipped them as 644)
-  chmod 755 "$R/usr/lib/lumen-update/backend/lumen-update" "$R/usr/lib/lumen-update/session/lumen-updater" 2>/dev/null || true
-  cp "$PLAN/manifest" "$STATE/manifest"
-  cp "$REPO_DIR/iso/packages.x86_64" "$STATE/packages"
-  echo "$TARGET" >"$STATE/commit"
-  date '+%Y-%m-%d %H:%M' >"$STATE/updated"
-  printf '%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "${BASE_COMMIT:0:7}" "${TARGET:0:7}" \
-    "$(git -C "$REPO_DIR" log -1 --format=%s "$TARGET")" >>"$STATE/history"
-  # keep the five newest backups
-  ls -1d "$STATE"/backups/*/ 2>/dev/null | sort | head -n -5 | xargs -r rm -rf
+# ================================================================== every kind of update (check --json, apply --ids)
+command -v jq >/dev/null || { echo "lumen-update: jq isn't installed (sudo pacman -S jq)." >&2; exit 1; }
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/lumen-update.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+# sizes like "12.3 MB" / "1.2 MiB" → bytes
+to_bytes() {
+  awk -v s="$*" 'BEGIN { n = s + 0; u = s; sub(/^[0-9.,]+[[:space:]]*/, "", u); gsub(/[[:space:]]/, "", u)
+    m["B"]=1; m["bytes"]=1; m["kB"]=1e3; m["KB"]=1e3; m["MB"]=1e6; m["GB"]=1e9; m["KiB"]=1024; m["MiB"]=1048576; m["GiB"]=1073741824
+    if (s == "" || !(u in m)) { print "null"; exit } printf "%d\n", n * m[u] }'
+}
+# packages whose update needs a restart to be used
+REBOOT_PKGS='^(linux|linux-.*|.*-dkms|nvidia.*|amd-ucode|intel-ucode|systemd|systemd-libs|glibc|mkinitcpio|plymouth|cryptsetup|lvm2|btrfs-progs|mesa|lib32-mesa|vulkan-.*|grub)$'
+ERRORS="$TMP/errors"; : >"$ERRORS"
+err() { jq -nc --arg source "$1" --arg message "$2" '{source: $source, message: $message}' >>"$ERRORS"; }
+
+# ---- system packages and LiquidDesktop (pacman, from a private copy of the package lists: no root needed, and the
+#      system's own lists stay as they are until updating — a "pacman -Sy" alone would leave a half-updated system)
+pacman_updates() {   # → $TMP/pacman.json
+  echo '[]' >"$TMP/pacman.json"
+  command -v pacman >/dev/null || return 0
+  local db="$CACHE/pacman-db" ok=1
+  mkdir -p "$db"; ln -sfn /var/lib/pacman/local "$db/local"
+  if is_root; then pacman -Sy --dbpath "$db" --logfile /dev/null --noprogressbar >/dev/null 2>&1 || ok=0
+  elif command -v fakeroot >/dev/null; then fakeroot -- pacman -Sy --dbpath "$db" --logfile /dev/null --noprogressbar >/dev/null 2>&1 || ok=0
+  else db=/var/lib/pacman; fi
+  ((ok)) || { err system "Couldn't download the package lists (no internet?)."; [ -d "$db/sync" ] || return 0; }
+  pacman -Qu --dbpath "$db" 2>/dev/null | grep -v '\[ignored\]' | awk '{print $1 "\t" $2 "\t" $4}' >"$TMP/pacman.tsv" || true
+  [ -s "$TMP/pacman.tsv" ] || return 0
+  # sizes (the packages' own, even when already downloaded)
+  pacman -Si --dbpath "$db" $(cut -f1 "$TMP/pacman.tsv") 2>/dev/null \
+    | awk -F' *: ' '/^Name/ { n = $2 } /^Download Size/ { print n "\t" $2 }' >"$TMP/sizes.tsv" || true
+  local name from to size
+  while IFS=$'\t' read -r name size; do printf '%s\t%s\n' "$name" "$(to_bytes "$size")"; done <"$TMP/sizes.tsv" >"$TMP/sizes2.tsv"
+  security_fixes
+  jq -Rn --rawfile sizes "$TMP/sizes2.tsv" --rawfile sec "$TMP/security.txt" --arg re "$REBOOT_PKGS" '
+    ($sizes | split("\n") | map(select(. != "") | split("\t") | {(.[0]): (.[1] | tonumber? // null)}) | add // {}) as $sz
+    | ($sec | split("\n") | map(select(. != ""))) as $secs
+    | [inputs | select(. != "") | split("\t") | {name: .[0], from: .[1], to: .[2]}
+       | {id: ((if .name | test("^liquid-desktop") then "desktop:" else "system:" end) + .name),
+          name: .name, kind: (if .name | test("^liquid-desktop") then "desktop" else "system" end),
+          from: .from, to: .to, size: ($sz[.name] // null), security: (.name as $n | $secs | index($n) != null),
+          reboot: (.name | test($re))}]' <"$TMP/pacman.tsv" >"$TMP/pacman.json"
+}
+# packages an update fixes a published security issue in (Arch's security tracker), when it can be reached
+security_fixes() {
+  : >"$TMP/security.txt"
+  command -v curl >/dev/null || return 0
+  local f="$CACHE/security-issues.json"
+  if [ ! -s "$f" ] || [ -n "$(find "$f" -mmin +360 2>/dev/null)" ]; then
+    curl -fsSL --max-time 15 -o "$f.tmp" https://security.archlinux.org/issues/all.json 2>/dev/null && mv -f "$f.tmp" "$f" || rm -f "$f.tmp"
+  fi
+  [ -s "$f" ] || return 0
+  local name from to fixed
+  # every fixed issue of a package being updated: fixed in a version newer than the installed one, up to the new one
+  jq -r --rawfile u "$TMP/pacman.tsv" '($u | split("\n") | map(select(. != "") | split("\t")[0])) as $names
+    | .[] | select(.status == "Fixed" and .fixed != null) | .fixed as $fx | .packages[] | select(. as $p | $names | index($p)) | "\(.)\t\($fx)"' \
+    "$f" 2>/dev/null | sort -u | while IFS=$'\t' read -r name fixed; do
+      IFS=$'\t' read -r _ from to < <(grep -P "^\Q$name\E\t" "$TMP/pacman.tsv")
+      [ "$(vercmp "$from" "$fixed")" -lt 0 ] && [ "$(vercmp "$to" "$fixed")" -ge 0 ] && echo "$name"
+    done | sort -u >"$TMP/security.txt" || true
+}
+
+# ---- Flatpak apps and runtimes (system-wide: the ones Lumen and lpkg install)
+flatpak_updates() {   # → $TMP/flatpak.json
+  echo '[]' >"$TMP/flatpak.json"
+  command -v flatpak >/dev/null || return 0
+  flatpak list --system --columns=application,branch,version 2>/dev/null >"$TMP/fp-installed.tsv" || true
+  [ -s "$TMP/fp-installed.tsv" ] || return 0
+  if ! timeout 60 flatpak remote-ls --system --updates --columns=application,branch,version,download-size,name 2>/dev/null >"$TMP/fp-updates.tsv"; then
+    err flatpak "Couldn't look for app updates (no internet?)."; return 0
+  fi
+  local app branch ver size name from
+  while IFS=$'\t' read -r app branch ver size name; do
+    [ -n "$app" ] || continue
+    from="$(awk -F'\t' -v a="$app" -v b="$branch" '$1 == a && $2 == b { print $3; exit }' "$TMP/fp-installed.tsv")"
+    jq -nc --arg id "flatpak:$app//$branch" --arg name "${name:-$app}" --arg from "$from" --arg to "$ver" --argjson size "$(to_bytes "$size")" \
+      '{id: $id, name: $name, kind: "flatpak", from: (if $from == "" then null else $from end), to: (if $to == "" then null else $to end),
+        size: $size, security: false, reboot: false}'
+  done <"$TMP/fp-updates.tsv" | jq -s . >"$TMP/flatpak.json"
+}
+
+# ---- firmware (fwupd: the LVFS)
+firmware_updates() {   # → $TMP/firmware.json
+  echo '[]' >"$TMP/firmware.json"
+  command -v fwupdmgr >/dev/null || return 0
+  local rc=0
+  timeout 60 fwupdmgr get-updates --json --no-unreported-check --no-metadata-check 2>/dev/null >"$TMP/fw.json" || rc=$?
+  # (2: nothing to update)
+  if [ "$rc" != 0 ] && [ "$rc" != 2 ]; then [ -s "$TMP/fw.json" ] || { err firmware "Couldn't look for firmware updates (fwupd)."; return 0; }; fi
+  jq -c '[(.Devices // [])[] | select((.Releases // []) | length > 0) | . as $d | ($d.Releases[0]) as $r
+    | {id: ("firmware:" + $d.DeviceId), name: ($d.Name // "Firmware"), kind: "firmware",
+       from: ($d.Version // null), to: ($r.Version // null), size: ($r.Size // null),
+       security: ((($r.Issues // []) | length) > 0),
+       reboot: ((($d.Flags // []) | (index("needs-reboot") != null or index("needs-shutdown") != null)) or ($d.Plugin == "uefi_capsule"))}]' \
+    "$TMP/fw.json" >"$TMP/firmware.json" 2>/dev/null || echo '[]' >"$TMP/firmware.json"
+}
+
+# ---- Lumen's own system files (the git repository)
+lumen_updates() {   # → $TMP/lumen.json, $TMP/notes
+  echo '[]' >"$TMP/lumen.json"; : >"$TMP/notes"
+  command -v git >/dev/null || return 0
+  local out
+  if ! out="$( (fetch; plan
+                echo "TARGET=$TARGET"; echo "CHANGES=$(cat "$PLAN/added" "$PLAN/updated" "$PLAN/conflicts" "$PLAN/removed" "$PLAN/packages" "$PLAN/migrations" | grep -c . || true)"
+                needs "$RESTART_RE" && echo REBOOT=1; rm -rf "$PLAN") 2>&1)"; then
+    err lumen "$(sed -n 's/^@@ERROR //p' <<<"$out" | head -1)"; return 0
+  fi
+  local target changes reboot=false
+  target="$(sed -n 's/^TARGET=//p' <<<"$out")"; changes="$(sed -n 's/^CHANGES=//p' <<<"$out")"
+  grep -qx REBOOT=1 <<<"$out" && reboot=true
+  [ -n "$target" ] && [ "$target" != "$BASE_COMMIT" ] || return 0
+  [ "${changes:-0}" -gt 0 ] || [ -z "$BASE_COMMIT" ] || ! git -C "$CACHE/repo" merge-base --is-ancestor "$BASE_COMMIT" "$target" 2>/dev/null || {
+    # new commits, nothing on this computer changes: remember the commit quietly (nothing to show)
+    return 0; }
+  jq -nc --arg from "${BASE_COMMIT:0:7}" --arg to "${target:0:7}" --argjson reboot "$reboot" \
+    '[{id: "lumen:system-files", name: "Lumen system files", kind: "system", from: (if $from == "" then null else $from end), to: $to,
+       size: null, security: false, reboot: $reboot}]' >"$TMP/lumen.json"
+  if [[ "$REPO" =~ ^https://github\.com/ ]]; then
+    if [ -n "$BASE_COMMIT" ]; then echo "${REPO%.git}/compare/${BASE_COMMIT:0:12}...${target:0:12}" >"$TMP/notes"
+    else echo "${REPO%.git}/commits/$BRANCH" >"$TMP/notes"; fi
+  fi
+}
+
+# everything → $TMP/updates.json, in the format of docs/updates.md
+collect() {
+  mkdir -p "$CACHE"
+  # (each on its own and side by side; one failing only leaves its part out, noted in "errors")
+  local f pids=()
+  for f in pacman_updates flatpak_updates firmware_updates lumen_updates; do
+    ( trap - ERR; set +e; "$f" ) </dev/null >/dev/null 2>&1 &
+    pids+=($!)
+  done
+  wait "${pids[@]}" || true
+  local pending=false
+  # already waiting for a restart: the kernel running now isn't installed any more, or an update said so
+  { [ -d "/usr/lib/modules/$(uname -r)" ] || [ ! -d /usr/lib/modules ]; } || pending=true
+  [ -f "$LOCKDIR/reboot-required" ] && pending=true
+  jq -n --arg checked "$(date -Iseconds)" --rawfile notes "$TMP/notes" --argjson pending "$pending" \
+    --slurpfile s "$TMP/pacman.json" --slurpfile f "$TMP/flatpak.json" --slurpfile w "$TMP/firmware.json" --slurpfile l "$TMP/lumen.json" \
+    --slurpfile e <(cat "$ERRORS") \
+    '($l[0] + $s[0] + $f[0] + $w[0]) as $u
+     | {checked: $checked, updates: $u,
+        reboot_required: ($pending or ($u | any(.reboot))),
+        notes_url: (($notes | rtrimstr("\n")) as $n | if $n == "" then null else $n end),
+        errors: $e}' >"$TMP/updates.json"
+}
+
+# a cached answer is good for 6½ hours, and only while nothing was installed or updated since
+cache_fresh() {   # <file>
+  [ -s "$1" ] && [ -z "$(find "$1" -mmin +390 2>/dev/null)" ] || return 1
+  local t f; t="$(stat -c %Y "$1")"
+  for f in /var/lib/pacman/local "$STATE/applied" /var/lib/flatpak/repo/refs/remotes; do
+    [ -e "$f" ] && [ "$(stat -c %Y "$f")" -gt "$t" ] && return 1
+  done
+  return 0
+}
+write_cache() {
+  mkdir -p "$CACHE"
+  cp "$TMP/updates.json" "$CACHE/updates.json.tmp" && mv -f "$CACHE/updates.json.tmp" "$CACHE/updates.json"
+  is_root && [ "$CACHE" = "$SYS_CACHE" ] && chmod 644 "$CACHE/updates.json" && chmod 755 "$CACHE"
+  return 0
+}
+check_json() {   # → stdout: the update list (cached when it's fresh)
+  if ! ((REFRESH)); then
+    local f best=""
+    for f in "$SYS_CACHE/updates.json" "$CACHE/updates.json"; do
+      cache_fresh "$f" || continue
+      [ -z "$best" ] || [ "$(stat -c %Y "$f")" -gt "$(stat -c %Y "$best")" ] && best="$f"
+    done
+    [ -n "$best" ] && { jq -c . "$best"; return 0; }
+  fi
+  collect
+  write_cache
+  jq -c . "$TMP/updates.json"
+}
+
+if [ "$CMD" = check ]; then
+  trap - ERR
+  check_json
+  exit 0
 fi
-rm -rf "$PLAN"
-progress 100 "Lumen is up to date."
-echo "@@DONE"
+
+if [ "$CMD" = refresh ]; then
+  trap - ERR
+  is_root || { echo "lumen-update refresh runs as root (lumen-update-refresh.timer)." >&2; exit 1; }
+  # not over a metered connection (a phone's hotspot…), unless asked
+  if ! ((FORCE)) && command -v busctl >/dev/null; then
+    m="$(busctl get-property org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager Metered 2>/dev/null | awk '{print $2}')"
+    case "$m" in 1|3) echo "On a metered connection: not looking for updates now."; exit 0 ;; esac
+  fi
+  command -v fwupdmgr >/dev/null && timeout 120 fwupdmgr refresh --assume-yes >/dev/null 2>&1 || true
+  collect
+  write_cache
+  jq -r '"\(.updates | length) update(s)\(if .reboot_required then ", a restart needed" else "" end)."' "$TMP/updates.json"
+  exit 0
+fi
+
+# ------------------------------------------------------------------ the words version (a terminal)
+if [ "$CMD" = interactive ]; then
+  trap - ERR
+  b=$'\e[1m' d=$'\e[2m' n=$'\e[0m' blue=$'\e[1;34m'
+  printf '%s==>%s Looking for updates…\n' "$blue" "$n"
+  REFRESH=1
+  check_json >"$TMP/u.json"
+  total="$(jq '.updates | length' "$TMP/u.json")"
+  jq -r '.errors[]? | "    (\(.source): \(.message))"' "$TMP/u.json"
+  if [ "$total" = 0 ]; then
+    echo "Everything is up to date."
+    jq -e .reboot_required "$TMP/u.json" >/dev/null && echo "Restart the computer to finish the last update."
+    exit 0
+  fi
+  for k in system desktop flatpak firmware; do
+    c="$(jq --arg k "$k" '[.updates[] | select(.kind == $k)] | length' "$TMP/u.json")"
+    [ "$c" = 0 ] && continue
+    case $k in system) t="System" ;; desktop) t="LiquidDesktop" ;; flatpak) t="Apps (Flatpak)" ;; firmware) t="Firmware" ;; esac
+    echo; echo "${b}$t${n} ($c)"
+    jq -r --arg k "$k" '[.updates[] | select(.kind == $k)] | .[0:12][]
+      | "  \(.name)  \(.from // "") → \(.to // "")\(if .security then "  (security fix)" else "" end)"' "$TMP/u.json"
+    [ "$c" -gt 12 ] && echo "  ${d}…and $((c - 12)) more${n}"
+  done
+  echo
+  jq -e .reboot_required "$TMP/u.json" >/dev/null && echo "A restart is needed afterwards."
+  url="$(jq -r '.notes_url // empty' "$TMP/u.json")"; [ -n "$url" ] && echo "What's new in Lumen: $url"
+  read -r -p "Install the $total update(s)? [Y/n] " a
+  case "$a" in ""|y|Y|yes|Yes) ;; *) echo "Nothing installed."; exit 0 ;; esac
+  ids="$(jq -r '[.updates[].id] | join(",")' "$TMP/u.json")"
+  if is_root; then exec "$SELF" apply --ids "$ids"; fi
+  exec pkexec "$SELF" apply --ids "$ids"
+fi
+
+# ------------------------------------------------------------------ resume (start-up after a power cut)
+if [ "$CMD" = resume ]; then
+  trap - ERR
+  is_root || exit 1
+  [ -f "$STATE/in-progress" ] || exit 0
+  take_lock
+  SNAP="$(sed -n 's/^snapshot=//p' "$STATE/in-progress")"
+  say() { echo "$*"; command -v plymouth >/dev/null && plymouth --ping 2>/dev/null && plymouth display-message --text="$*" 2>/dev/null; true; }
+  say "Finishing the update that was interrupted…"
+  pgrep -x pacman >/dev/null || rm -f /var/lib/pacman/db.lck
+  # the packages were downloaded before anything was installed: finish the transaction from pacman's cache
+  LUMEN_SNAPSHOT_SKIP=1 pacman -Su --noconfirm --disable-download-timeout || echo "Finishing the package update failed: run lpkg update (or Software Update) again."
+  mkinitcpio -P || true
+  [ -d /boot/grub ] && grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || true
+  [ -n "$SNAP" ] && lumen-snapshots create --post "$SNAP" --kind update "After the interrupted update" >/dev/null 2>&1 || true
+  rm -f "$STATE/in-progress"
+  say "The update is finished."
+  exit 0
+fi
+
+# ------------------------------------------------------------------ apply: every kind (--ids, --json-progress)
+[ "$CMD" = apply ] || exit 0
+# as yourself: through polkit (org.lumen.update.apply), which asks for an administrator's password once
+if ! is_root && ! ((DRY)); then
+  if ! command -v pkexec >/dev/null; then
+    m="Installing updates needs root: sudo lumen-update apply …"
+    if ((JSONP)); then jq -cn --arg m "$m" '{phase: "error", percent: 0, message: $m}, {phase: "done", ok: false, snapshot: null, reboot_required: false}'; exit 1; fi
+    die "$m"
+  fi
+  exec pkexec "$SELF" "${ARGV[@]}"
+fi
+
+# progress: JSON lines ({"phase","percent","message"}, docs/updates.md), or words. Everything this prints — pacman's
+# output too — goes through one reader, which turns it into progress lines in order; the last line is "done".
+PCT=0 PHASE=snapshot
+if ((JSONP)); then
+  exec 3>&1
+  exec > >(
+    phase=snapshot pct=0 lo=0 hi=0 total=0 n=0
+    emit() { jq -cn --arg p "$1" --argjson c "$2" --arg m "$3" '{phase: $p, percent: $c, message: $m}' >&3; }
+    while IFS= read -r l; do
+      case "$l" in
+        "@@PHASE "*) phase="${l#@@PHASE }" ;;
+        "@@PROGRESS "*) l="${l#@@PROGRESS }"; pct="${l%% *}"; emit "$phase" "$pct" "${l#* }" ;;
+        "@@COUNT "*) read -r lo hi total <<<"${l#@@COUNT }"; n=0 ;;
+        "@@ERROR "*) emit error "$pct" "${l#@@ERROR }" ;;
+        "@@FINAL "*) printf '%s\n' "${l#@@FINAL }" >&3 ;;
+        @@*|"+ "*|"") ;;
+        *)
+          # pacman: one "upgrading x..." / "installing x..." line per package
+          if [ "$total" -gt 0 ] && [[ "$l" =~ ^(upgrading|installing|reinstalling|downgrading|removing)\ .*\.\.\.$ ]]; then
+            n=$((n + 1)); [ $n -le "$total" ] && pct=$((lo + (hi - lo) * n / total))
+          fi
+          emit "$phase" "$pct" "$l" ;;
+      esac
+    done
+  ) 2>&1
+  JPID=$!
+fi
+phase() { PHASE="$1"; ((JSONP)) && echo "@@PHASE $1"; return 0; }
+progress() { PCT="$1"; if ((JSONP)); then echo "@@PROGRESS $1 $2"; else printf '\e[1;34m==>\e[0m %s\n' "$2"; fi; }
+log() { echo "$*"; }
+SNAP="" REBOOT_NEEDED=0 FAILED_IN=""
+finish() {   # <ok>
+  local ok="$1"
+  if ((JSONP)); then
+    echo "@@FINAL $(jq -cn --argjson ok "$ok" --arg s "$SNAP" --argjson r "$( ((REBOOT_NEEDED)) && echo true || echo false)" \
+      '{phase: "done", ok: $ok, snapshot: (if $s == "" then null else ($s | tonumber) end), reboot_required: $r}')"
+    exec >&- 2>&-
+    wait "$JPID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP"
+  [ "$ok" = true ] && exit 0 || exit 1
+}
+die() {
+  if ((JSONP)); then echo "@@ERROR $*${SNAP:+ (The system from before the update is snapshot $SNAP.)}"
+  else printf '\e[1;31mError:\e[0m %s\n' "$*${SNAP:+ (The system from before the update is snapshot $SNAP: sudo lumen-snapshots rollback $SNAP)}"; fi
+  # stopped before pacman finished: the start-up after this finishes it (lumen-update-resume.service)
+  [ "$FAILED_IN" = install ] || rm -f "$STATE/in-progress"
+  finish false
+}
+trap 'die "“$BASH_COMMAND” failed (line $LINENO)."' ERR
+run() { if ((DRY)); then echo "+ $*"; else "$@"; fi; }
+
+mkdir -p "$STATE"
+take_lock
+log "Lumen update — $(date)"
+progress 1 "Looking for updates…"
+REFRESH=1
+collect
+# what to install: the ids asked for, or everything there is
+if ((IDS_GIVEN)) && [ -n "$IDS" ]; then
+  jq -c --arg ids "$IDS" '($ids | split(",") | map(select(. != ""))) as $want | [.updates[] | select(.id as $i | $want | index($i))]' "$TMP/updates.json" >"$TMP/sel.json"
+  for id in ${IDS//,/ }; do jq -e --arg i "$id" 'any(.[]; .id == $i)' "$TMP/sel.json" >/dev/null || log "Not available any more (already installed?): $id"; done
+else jq -c '.updates' "$TMP/updates.json" >"$TMP/sel.json"; fi
+N_PKG="$(jq '[.[] | select(.kind == "system" or .kind == "desktop") | select(.id != "lumen:system-files")] | length' "$TMP/sel.json")"
+N_APP="$(jq '[.[] | select(.kind == "flatpak")] | length' "$TMP/sel.json")"
+N_FW="$(jq '[.[] | select(.kind == "firmware")] | length' "$TMP/sel.json")"
+DO_LUMEN="$(jq 'any(.[]; .id == "lumen:system-files")' "$TMP/sel.json")"
+jq -e 'any(.[]; .reboot)' "$TMP/sel.json" >/dev/null && REBOOT_NEEDED=1
+if [ "$N_PKG" = 0 ] && [ "$N_APP" = 0 ] && [ "$N_FW" = 0 ] && [ "$DO_LUMEN" = false ]; then
+  progress 100 "Everything is up to date."
+  phase "done"
+  finish true
+fi
+# (Arch doesn't support updating some packages and not others: choosing any system package updates them all)
+if [ "$N_PKG" -gt 0 ]; then
+  N_ALL="$(jq '[.[] | select(.kind == "system" or .kind == "desktop") | select(.id != "lumen:system-files")] | length' <(jq '.updates' "$TMP/updates.json"))"
+  [ "$N_ALL" -gt "$N_PKG" ] && log "Updating all $N_ALL system packages (Arch Linux updates its packages together)." && N_PKG="$N_ALL"
+fi
+plural() { [ "$1" = 1 ] && echo "$1 $2" || echo "$1 ${3:-$2s}"; }
+if [ "$N_PKG" -gt 0 ]; then WHAT="$(plural "$N_PKG" package)"; [ "$N_APP" -gt 0 ] && WHAT+=" and $(plural "$N_APP" app)"
+elif [ "$N_APP" -gt 0 ]; then WHAT="$(plural "$N_APP" app)"
+elif [ "$DO_LUMEN" = true ]; then WHAT="Lumen"
+else WHAT="firmware"; fi
+
+# ---- 1. a snapshot of the system: nothing changes without one (when the system has snapshots at all)
+phase snapshot
+if [ -x /usr/bin/lumen-snapshots ] && /usr/bin/lumen-snapshots status >/dev/null 2>&1 && [ -f /etc/snapper/configs/root ]; then
+  progress 3 "Taking a snapshot of the system…"
+  if ((DRY)); then log "+ lumen-snapshots create --pre"
+  else
+    SNAP="$(/usr/bin/lumen-snapshots create --pre --kind update --important "Before updating $WHAT" 2>&1)" && [[ "$SNAP" =~ ^[0-9]+$ ]] \
+      || { SNAP=""; die "Couldn't take a snapshot of the system first, so nothing was changed. (Is the disk full?)"; }
+    log "Snapshot $SNAP: the system from before this update (Time Machine, or the start-up menu, can bring it back)."
+    # a system change: count the next start-ups, and go back to this snapshot if they keep failing
+    if [ "$N_PKG" -gt 0 ] || [ "$DO_LUMEN" = true ] || [ "$N_FW" -gt 0 ]; then /usr/bin/lumen-snapshots arm "$SNAP" || true; fi
+  fi
+else log "No snapshots on this system (they need Btrfs): updating without one."; fi
+export LUMEN_SNAPSHOT_SKIP=1     # one pair for the whole update, not one per pacman run
+((DRY)) || printf 'snapshot=%s\nstarted=%s\n' "$SNAP" "$(date -Iseconds)" >"$STATE/in-progress"
+
+# ---- 2. downloads first, so nothing is half-installed for want of the internet
+if [ "$N_PKG" -gt 0 ]; then
+  phase download
+  progress 5 "Downloading the package lists…"
+  run pacman -Sy --noconfirm --noprogressbar
+  mapfile -t FILES < <(pacman -Sup --print-format '%f' 2>/dev/null)
+  progress 6 "Downloading $(plural "${#FILES[@]}" package)…"
+  if ! ((DRY)) && [ ${#FILES[@]} -gt 0 ]; then
+    CACHEDIR="$(pacman-conf CacheDir 2>/dev/null | head -1)"; CACHEDIR="${CACHEDIR:-/var/cache/pacman/pkg/}"
+    ( last=-1; while sleep 2; do
+        have=0; for f in "${FILES[@]}"; do [ -f "$CACHEDIR/$f" ] && have=$((have + 1)); done
+        p=$((6 + 34 * have / ${#FILES[@]})); [ "$p" != "$last" ] && { last=$p; progress "$p" "Downloading… ($have of ${#FILES[@]})"; }
+      done ) &
+    WATCH=$!
+    run pacman -Suw --noconfirm --noprogressbar || { kill $WATCH 2>/dev/null; die "Downloading the updates failed (no internet?). Nothing was installed."; }
+    kill $WATCH 2>/dev/null || true; wait $WATCH 2>/dev/null || true
+  fi
+  progress 40 "Downloaded."
+fi
+
+# ---- 3. installing: packages, Lumen's files, apps
+phase install
+if [ "$N_PKG" -gt 0 ]; then
+  progress 41 "Installing $(plural "$N_PKG" package)…"
+  FAILED_IN=install
+  ((JSONP)) && echo "@@COUNT 41 68 $N_PKG"
+  run pacman -Su --noconfirm --noprogressbar || die "Installing the updates failed. They're finished at the next start-up, or run this again."
+  ((JSONP)) && echo "@@COUNT 0 0 0"
+  FAILED_IN=""
+  UPGRADE=1
+fi
+if [ "$DO_LUMEN" = true ]; then
+  progress 69 "Updating Lumen's system files…"
+  P_PKGS=70 P_FILES=72 P_STEPS=74 P_FINISH=76
+  fetch
+  lumen_files_apply
+fi
+if [ "$N_APP" -gt 0 ]; then
+  progress 78 "Updating $(plural "$N_APP" app)…"
+  mapfile -t REFS < <(jq -r '.[] | select(.kind == "flatpak") | .id | sub("^flatpak:"; "")' "$TMP/sel.json")
+  run flatpak update --system -y --noninteractive "${REFS[@]}" || log "Some apps couldn't be updated (continuing)."
+fi
+
+# ---- 4. firmware: never on a battery below 30%
+if [ "$N_FW" -gt 0 ]; then
+  phase firmware
+  progress 85 "Updating firmware…"
+  low=""
+  for b in /sys/class/power_supply/*; do
+    [ "$(cat "$b/type" 2>/dev/null)" = Battery ] && [ "$(cat "$b/scope" 2>/dev/null)" != Device ] || continue
+    c="$(cat "$b/capacity" 2>/dev/null || echo 100)"; [ "$c" -lt 30 ] && low="$c"
+  done
+  if [ -n "$low" ]; then
+    log "The battery is at $low%: firmware is only updated from 30% up. Charge it and update again."
+  else
+    while read -r dev; do
+      run fwupdmgr update "$dev" --assume-yes --no-reboot-check || log "This firmware update failed: $dev (continuing)."
+    done < <(jq -r '.[] | select(.kind == "firmware") | .id | sub("^firmware:"; "")' "$TMP/sel.json")
+  fi
+fi
+
+# ---- 5. cleaning up
+phase cleanup
+progress 95 "Cleaning up…"
+if ! ((DRY)); then
+  [ -n "$SNAP" ] && { /usr/bin/lumen-snapshots create --post "$SNAP" --kind update "After updating $WHAT" >/dev/null 2>&1 || log "Couldn't take the snapshot after the update."; }
+  command -v paccache >/dev/null && paccache -rq -k2 >/dev/null 2>&1 || true
+  rm -f "$STATE/in-progress"
+  touch "$STATE/applied"
+  rm -f "$SYS_CACHE/updates.json"
+  [ -n "${PKEXEC_UID:-}" ] && h="$(getent passwd "$PKEXEC_UID" | cut -d: -f6)" && rm -f "$h/.cache/lumen-update/updates.json"
+  if ((REBOOT_NEEDED)); then mkdir -p "$LOCKDIR"; touch "$LOCKDIR/reboot-required"; fi
+fi
+progress 100 "$( ((REBOOT_NEEDED)) && echo "Updated. Restart the computer to finish." || echo "Everything is up to date.")"
+phase "done"
+finish true

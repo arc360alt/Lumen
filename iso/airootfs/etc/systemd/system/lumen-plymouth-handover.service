@@ -1,0 +1,12 @@
+# Lumen: end the boot screen (Plymouth) once the login screen or desktop is up, keeping its picture: when the login
+# screen doesn't end it itself (it does with $LIQUID_PLYMOUTH=1), here, at the latest 20 s after greetd started.
+# plymouth-quit-wait.service (getty and the rest of the start-up wait for it) finishes then.
+[Unit]
+Description=Hand the screen over from the boot screen to the login screen
+After=greetd.service
+ConditionPathExists=/usr/bin/plymouth
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/lumen/plymouth-handover quit-later
+TimeoutStartSec=40s

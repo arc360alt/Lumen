@@ -1,0 +1,17 @@
+# Lumen: after an update, did the login screen (or the desktop) come up and stay up? Part of boot-complete.target:
+# when this fails the start-up doesn't count as good, and after three of those GRUB starts the system from before
+# the update (lumen-snapshots arm). Does nothing when no update is being checked.
+[Unit]
+Description=Check that the login screen came up
+After=display-manager.service graphical.target
+Before=boot-complete.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/lumen-snapshots boot-check
+TimeoutStartSec=4min
+
+[Install]
+RequiredBy=boot-complete.target
+WantedBy=graphical.target

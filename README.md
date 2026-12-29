@@ -96,7 +96,12 @@ Other options: `--bios` (legacy BIOS), `--reset` (blank virtual disk), `--iso FI
 
 - **Everything on the official Arch ISO.** The profile in [iso/](iso/) starts from archiso's `releng` profile, so all of its packages and tools are included.
 - **LiquidDesktop**, built from its own [PKGBUILD](https://github.com/arc360alt/LiquidDesktop/blob/main/packaging/arch/PKGBUILD) at the newest commit on every build. Its dependencies come with the package, and `build.sh` adds every *optional* dependency listed in that PKGBUILD to the ISO automatically. When LiquidDesktop adds one, the next build includes it. The exceptions are `sddm`, `qt6-svg` and `xorg-xinit` (the session is Wayland, so nothing uses `startx`); change these with `LIQUID_OPTDEPENDS_SKIP`. Before `mkarchiso` runs, the build checks that every package resolves. The commit is recorded in `/usr/share/lumen/build-info`, and the installer's Review step shows it.
-- **Lumen boot screen**: a Plymouth theme ([iso/airootfs/usr/share/plymouth/themes/lumen](iso/airootfs/usr/share/plymouth/themes/lumen)). It shows the Lumen drop on black with a thin progress bar, and a glass field when an encrypted disk asks for its passphrase. It runs on the live ISO and on installed systems.
+- **Lumen boot screen**: a Plymouth theme ([iso/airootfs/usr/share/plymouth/themes/lumen](iso/airootfs/usr/share/plymouth/themes/lumen)).
+  - It shows the login screen's own wallpaper with the Lumen drop and a thin progress bar. When an encrypted disk asks
+    for its passphrase, it shows the login screen's glass "Enter Password" field.
+  - The screen goes from the firmware logo to the login screen without text or a blank screen in between
+    ([docs/boot.md](docs/boot.md)).
+  - It runs on the live ISO and on installed systems.
 - **fastfetch** with Lumen's own logo, the drop drawn in its blue → purple colours, shown each time a terminal opens ([/etc/xdg/fastfetch/config.jsonc](iso/airootfs/etc/xdg/fastfetch/config.jsonc)).
 - **lpkg**, Lumen's package manager: Arch's repositories, the AUR and Flathub in one command ([above](#lpkg-the-package-manager--lpkg)).
 - **fish** as the shell, with the **Starship** prompt in Lumen's look ([/etc/lumen/starship.toml](iso/airootfs/etc/lumen/starship.toml); a `~/.config/starship.toml` of your own replaces it), set up in [/etc/fish/conf.d/lumen.fish](iso/airootfs/etc/fish/conf.d/lumen.fish). Turn off fastfetch with `set -U lumen_fastfetch off`; back to bash with `chsh -s /bin/bash`.
@@ -106,15 +111,22 @@ Other options: `--bios` (legacy BIOS), `--reset` (blank virtual disk), `--iso FI
 - **A Wayland session.** LiquidDesktop draws the screen with its own compositor (`liquid-compositor`: wlroots, with SceneFX
   for the blur, shadows and rounded corners), with no X server. X11 apps run through Xwayland, and screen sharing goes
   through `xdg-desktop-portal-wlr`. Automatic login starts it with `/usr/lib/lumen/liquid-desktop-autologin`.
-- **LiquidDesktop's login screen.** greetd runs `liquid-desktop-greeter` inside cage. This is the same setup that LiquidDesktop's *Settings › Lock Screen › Login Screen* writes (`main/sddm.js`, `useWebGreeter`).
+- **LiquidDesktop's login screen.** greetd runs `liquid-desktop-greeter --compositor`: the login screen in LiquidDesktop's own compositor, which falls back to cage by itself when `liquid-compositor` isn't installed. Apart from `--compositor`, this is the same setup that LiquidDesktop's *Settings › Lock Screen › Login Screen* writes (`main/sddm.js`, `useWebGreeter`).
 - **Flatpak with Flathub** as a system-wide remote (`/etc/flatpak/remotes.d/flathub.flatpakrepo`), which LiquidDesktop's App Store uses directly.
 - Fonts (Noto, emoji, CJK), GParted and zram swap.
-- **Snapshots on Btrfs** (`lumen-snapshots`): snapper takes one before and after every package change (snap-pac) and
-  Software Update takes one before every Lumen update. They're listed in the start-up menu under **Lumen snapshots**
-  (grub-btrfs) and start with a temporary writable layer (`systemd.volatile=overlay`, added to the start-up image by
-  the [lumen-snapshots hook](iso/airootfs/etc/initcpio/install/lumen-snapshots)), so you can look around safely, then keep one:
-  `sudo lumen-snapshots rollback <number>` (the system you had is kept until `sudo lumen-snapshots cleanup`).
-  `/home`, `/var/log`, the package cache and `/swap` are separate subvolumes and are never rolled back.
+- **Snapshots on Btrfs** (`lumen-snapshots`, [docs/snapshots.md](docs/snapshots.md)):
+  - One before and after every package change, through Lumen's own pacman hooks, so lpkg is covered too, and before
+    and after every update. Each has a description you can read ("Before updating 143 packages", "Before
+    installing steam").
+  - The start-up menu lists **Lumen — before the last update** and the five newest under **Lumen snapshots**. These
+    start with a temporary writable layer (`systemd.volatile=overlay`, added to the start-up image by the
+    [lumen-snapshots hook](iso/airootfs/etc/initcpio/install/lumen-snapshots)), so you can look around safely.
+  - To keep one: `lumen-snapshots rollback <number>`. It takes a snapshot of the current system first, so it can be
+    undone.
+  - After an update the start-ups are counted. If the desktop doesn't come up three times in a row, the computer
+    starts the system from before the update by itself.
+  - `/home`, `/var/log`, `/var/cache`, `/var/tmp`, Flatpak apps and `/swap` are separate subvolumes and are never
+    rolled back.
 - **Hibernation** (`lumen-hibernation enable|disable|status`): a swap file the size of the memory (`/swap/swapfile` in
   its own `@swap` subvolume, or `/swapfile`), used after zram, with `resume=` / `resume_offset=` on the kernel command
   line. On laptops, closing the lid on battery sleeps and hibernates after 2 hours (suspend-then-hibernate).
@@ -289,7 +301,9 @@ That's all. Build ISOs from committed work, so the starting commit is a real one
 
 ```sh
 cd updater && npm start            # the app in test mode: checks for real, simulates installing (no root)
-lumen-update check | jq            # what an update would change, as JSON
+lumen-update                       # every update (packages, LiquidDesktop, Flatpak apps, firmware), and install them
+lumen-update check --json | jq     # the same as JSON, for Settings › Software Update (docs/updates.md)
+lumen-update check | jq            # what an update of Lumen's files would change, as JSON
 sudo lumen-update apply --upgrade  # update from a terminal
 # try it on a system in a folder:   lumen-update apply --root /tmp/fakeroot --repo /path/to/Lumen
 ```

@@ -1,0 +1,12 @@
+# Lumen: …and one after it (the pair shows what the change did: snapper status <pre>..<post>)
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Taking a snapshot of the system after the change (Lumen)...
+When = PostTransaction
+Exec = /usr/bin/lumen-snapshots pacman-post

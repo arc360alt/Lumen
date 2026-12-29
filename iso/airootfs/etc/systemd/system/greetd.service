@@ -1,0 +1,32 @@
+# Lumen: greetd (runs the login screen), as Arch's /usr/lib/systemd/system/greetd.service except for the hand-over
+# from the boot screen (Plymouth), which mustn't flash a black or text screen in between:
+#  - not after plymouth-quit-wait.service: that waits for Plymouth to end, which blanks the screen first
+#  - instead of plymouth-quit.service (which would blank it too): Plymouth lets go of the screen and leaves its last
+#    picture up (plymouth deactivate) right before the login screen's compositor takes the screen over; the login
+#    screen ends Plymouth once it has drawn ($LIQUID_PLYMOUTH=1), and lumen-plymouth-handover.service makes sure it
+#    ends if it doesn't (older LiquidDesktop)
+#  - no text console on tty1 (greetd's): getty@tty1 is off
+# See docs/boot.md.
+[Unit]
+Description=Greeter daemon
+After=systemd-user-sessions.service plymouth-start.service
+After=getty@tty1.service
+Conflicts=getty@tty1.service plymouth-quit.service
+OnFailure=plymouth-quit.service
+Wants=lumen-plymouth-handover.service
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/lib/lumen/plymouth-handover deactivate
+ExecStart=greetd
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+TimeoutStopSec=30s
+KeyringMode=shared
+Restart=always
+RestartSec=1
+StartLimitBurst=5
+StartLimitInterval=30
+
+[Install]
+Alias=display-manager.service

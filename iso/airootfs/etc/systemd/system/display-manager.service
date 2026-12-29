@@ -1,1 +1,1 @@
-/usr/lib/systemd/system/greetd.service
+/etc/systemd/system/greetd.service

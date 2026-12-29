@@ -206,17 +206,18 @@ ttf-dejavu
 ttf-liberation
 # the installer's and Software Update's tools
 jq
+# asking for an administrator's password (pkexec): updates, restoring snapshots
+polkit
 git
 gparted
 zram-generator
 os-prober
 gnupg
 # snapshots on Btrfs (lumen-snapshots): one before and after every package change and Lumen update, listed in the
-# start-up menu
+# start-up menu by Lumen itself (docs/snapshots.md)
 snapper
-snap-pac
-grub-btrfs
-inotify-tools
+# firmware updates from the LVFS, offered in Software Update (lumen-update, docs/updates.md)
+fwupd
 # background services (/usr/lib/lumen/enable-services): power modes, printing and network printers, SSD TRIM,
 # package cache cleanup, mirror list refresh, battery details
 power-profiles-daemon

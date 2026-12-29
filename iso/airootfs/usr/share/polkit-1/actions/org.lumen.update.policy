@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Lumen: installing updates (lumen-update apply, run as yourself, asks through pkexec). Administrators (wheel)
+     type their password once; it's remembered for a few minutes. docs/updates.md -->
+<policyconfig>
+  <vendor>Lumen</vendor>
+  <vendor_url>https://github.com/arc360alt/Lumen</vendor_url>
+  <action id="org.lumen.update.apply">
+    <description>Install software and firmware updates</description>
+    <message>Installing updates needs an administrator's password.</message>
+    <icon_name>lumen-updater</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/lumen-update/backend/lumen-update</annotate>
+  </action>
+</policyconfig>

@@ -1,0 +1,11 @@
+# Lumen: rewrite the start-up menu's snapshot entries whenever snapshots are taken or deleted
+[Unit]
+Description=Watch the system's snapshots for the start-up menu
+ConditionPathIsMountPoint=/.snapshots
+
+[Path]
+PathModified=/.snapshots
+Unit=lumen-snapshots-menu.service
+
+[Install]
+WantedBy=multi-user.target

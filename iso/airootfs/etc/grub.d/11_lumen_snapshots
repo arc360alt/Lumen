@@ -1,0 +1,5 @@
+#!/bin/sh
+# Lumen: the system's snapshots in the start-up menu ("Lumen — before the last update" and "Lumen snapshots"),
+# from /boot/grub/lumen-snapshots.cfg, which lumen-snapshots boot-entries rewrites whenever the snapshots change.
+[ -x /usr/bin/lumen-snapshots ] && exec /usr/bin/lumen-snapshots grub-script menu 2>/dev/null
+exit 0

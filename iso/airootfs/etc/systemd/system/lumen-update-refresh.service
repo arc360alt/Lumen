@@ -1,0 +1,15 @@
+# Lumen: look for updates in the background (system packages, LiquidDesktop, Flatpak apps, firmware, Lumen's own
+# files), so "lumen-update check --json" — Settings › Software Update — answers at once. Only on mains power;
+# lumen-update skips metered connections itself.
+[Unit]
+Description=Look for Lumen updates
+After=network-online.target
+Wants=network-online.target
+ConditionACPower=true
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/lumen-update refresh
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=15min

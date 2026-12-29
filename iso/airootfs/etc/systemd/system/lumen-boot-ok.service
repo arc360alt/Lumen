@@ -1,0 +1,13 @@
+# Lumen: the start-up is good (boot-complete.target reached): stop counting start-ups
+[Unit]
+Description=Mark this start-up as good
+Requires=boot-complete.target
+After=boot-complete.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/lumen-snapshots boot-ok
+
+[Install]
+WantedBy=graphical.target
